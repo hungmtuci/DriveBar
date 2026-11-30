@@ -113,6 +113,7 @@ struct DriveSharePermissionResult: Codable, Sendable {
 struct SharedFolderInspectResult: Codable, Sendable {
     let ok: Bool
     let isBroken: Bool?
+    let accessMode: String?
     let folderId: String?
     let resourceKey: String?
     let folderName: String?
@@ -322,7 +323,7 @@ final class LocalFolderDriveSyncService: ObservableObject {
     @Published private(set) var isGlobalSyncing: Bool = false
     @Published private(set) var syncAgentRunning: Bool = false
     @Published private(set) var syncAgentPID: Int32? = nil
-    @Published private(set) var syncAgentVersion: String = "2.0.1"
+    @Published private(set) var syncAgentVersion: String = "2.0.2"
     @Published private(set) var syncAgentLastError: String? = nil
     @Published var defaultDriveSyncSubfolder: String {
         didSet {
@@ -333,7 +334,7 @@ final class LocalFolderDriveSyncService: ObservableObject {
     nonisolated private static let pairsStorageKey = "drivebar.localFolderSyncPairs.v1"
     nonisolated private static let defaultSubfolderKey = "drivebar.defaultDriveSyncSubfolder.v1"
     nonisolated private static let finderSyncTagVI = "Đồng bộ GDrive"
-    nonisolated private static let expectedHelperVersion = "2.0.1"
+    nonisolated private static let expectedHelperVersion = "2.0.2"
     nonisolated private static let launchAgentLabel = "com.hunglx.DriveBar.syncd"
 
     private struct MappedPairEntry: Sendable {
@@ -1327,7 +1328,7 @@ final class LocalFolderDriveSyncService: ObservableObject {
         let trimmed = urlOrID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             completion(SharedFolderInspectResult(
-                ok: false, isBroken: false, folderId: nil, resourceKey: nil,
+                ok: false, isBroken: false, accessMode: nil, folderId: nil, resourceKey: nil,
                 folderName: nil, mimeType: nil, ownerName: nil,
                 suggestedLocalPath: nil, suggestedDrivePath: nil,
                 errorMessage: L("Vui lòng nhập hoặc dán link Google Drive", "Please paste a Google Drive link")
@@ -1343,7 +1344,7 @@ final class LocalFolderDriveSyncService: ObservableObject {
             proc.standardOutput = outPipe
             proc.standardError = FileHandle.nullDevice
             var result = SharedFolderInspectResult(
-                ok: false, isBroken: false, folderId: nil, resourceKey: nil,
+                ok: false, isBroken: false, accessMode: nil, folderId: nil, resourceKey: nil,
                 folderName: nil, mimeType: nil, ownerName: nil,
                 suggestedLocalPath: nil, suggestedDrivePath: nil,
                 errorMessage: L("Không thể kiểm tra link Google Drive", "Unable to inspect Google Drive link")
@@ -1357,7 +1358,7 @@ final class LocalFolderDriveSyncService: ObservableObject {
                 }
             } catch {
                 result = SharedFolderInspectResult(
-                    ok: false, isBroken: false, folderId: nil, resourceKey: nil,
+                    ok: false, isBroken: false, accessMode: nil, folderId: nil, resourceKey: nil,
                     folderName: nil, mimeType: nil, ownerName: nil,
                     suggestedLocalPath: nil, suggestedDrivePath: nil,
                     errorMessage: error.localizedDescription
@@ -1381,7 +1382,10 @@ final class LocalFolderDriveSyncService: ObservableObject {
         let stdLocal = (localPath as NSString).standardizingPath
         let cleanURL = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !stdLocal.isEmpty, !cleanURL.isEmpty else { return nil }
-        let targetDrive = ((driveTargetPath ?? suggestedDriveTargetPath(for: stdLocal)) as NSString).standardizingPath
+        let defaultDrive = stdLocal.contains("/Library/CloudStorage/GoogleDrive-")
+            ? stdLocal
+            : suggestedDriveTargetPath(for: stdLocal)
+        let targetDrive = ((driveTargetPath ?? defaultDrive) as NSString).standardizingPath
 
         let pair: SyncedFolderPair
         let opName: String
@@ -1624,7 +1628,8 @@ final class LocalFolderDriveSyncService: ObservableObject {
         pair: SyncedFolderPair,
         payload: [String: Any]
     ) -> (SyncedFolderPair, SyncExecutionReport) {
-        if let cmdRes = submitEngineCommandAndWait(op: op, pairID: pair.id, payload: payload, timeout: 60.0) {
+        let cmdTimeout: TimeInterval = pair.syncMode == .remoteSharedLink ? 300.0 : 60.0
+        if let cmdRes = submitEngineCommandAndWait(op: op, pairID: pair.id, payload: payload, timeout: cmdTimeout) {
             let resolvedPair = cmdRes.pair ?? pair
             let rep = cmdRes.report
             let report = SyncExecutionReport(
@@ -1645,11 +1650,12 @@ final class LocalFolderDriveSyncService: ObservableObject {
         pair: SyncedFolderPair
     ) -> (SyncedFolderPair, SyncExecutionReport) {
         // 1. Primary path: Single-writer command channel (`commands/` -> `results/`)
+        let cmdTimeout: TimeInterval = pair.syncMode == .remoteSharedLink ? 300.0 : 60.0
         if let cmdRes = submitEngineCommandAndWait(
             op: "sync",
             pairID: pair.id,
             payload: ["force": true],
-            timeout: 60.0
+            timeout: cmdTimeout
         ), cmdRes.pair != nil || cmdRes.report != nil {
             var updated = cmdRes.pair ?? pair
             if let rep = cmdRes.report {

@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/python3.11
+#!/usr/bin/env python3
 from __future__ import annotations
 """
 DriveBar Local Folder <-> Google Drive Sync Engine & LaunchAgent Daemon.
@@ -9,15 +9,19 @@ Provides:
 - Single-writer `sync_pairs.json` (schemaVersion 2) guarded by `fcntl.flock`
 - Atomic file-based command channel (`commands/<epoch_ms>-<uuid>.json` -> `results/<uuid>.json`)
 - Event-driven kqueue daemon loop with 300s safety-net interval and 15m shared-link polling
+- Dual-mode shared Google Drive link pull: OAuth API v3 with automatic Public Web fallback
 """
 import argparse
 import datetime
 import fcntl
 import hashlib
+import html as html_lib
+import http.cookiejar
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import re
 import select
 import shutil
 import socket
@@ -34,7 +38,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-HELPER_VERSION = "2.0.1"
+HELPER_VERSION = "2.0.2"
 
 FINDER_TAG_NAME = "Đồng bộ GDrive\n2"  # Green tag (2) in macOS Finder
 
@@ -158,7 +162,11 @@ def write_json_atomic(target_path: Path, payload: Any, indent: Optional[int] = 2
         os.close(fd)
         fd = None
         os.replace(tmp_path, target_path)
-        os.chmod(target_path, mode)
+        try:
+            os.chmod(target_path, mode)
+        except FileNotFoundError:
+            # Target may already have been consumed and unlinked by the Swift IPC watcher.
+            pass
     except Exception:
         if fd is not None:
             try:
@@ -1280,8 +1288,56 @@ def _sync_single_pair_impl(
 # ============================================================
 # SHARED GOOGLE DRIVE LINK INSPECTION & INCREMENTAL PULL
 # ============================================================
+PUBLIC_WEB_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+_JS_ESCAPE_RE = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[\\/\"'bfnrt])")
+_JS_SIMPLE_ESCAPES = {
+    "\\": "\\",
+    "/": "/",
+    '"': '"',
+    "'": "'",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+GOOGLE_WORKSPACE_EXPORTS = {
+    "application/vnd.google-apps.document": (
+        ".docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    "application/vnd.google-apps.spreadsheet": (
+        ".xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    "application/vnd.google-apps.presentation": (
+        ".pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+}
+
+PUBLIC_WORKSPACE_EXPORT_URLS = {
+    "application/vnd.google-apps.document": (
+        ".docx",
+        "https://docs.google.com/document/d/{id}/export?format=docx",
+    ),
+    "application/vnd.google-apps.spreadsheet": (
+        ".xlsx",
+        "https://docs.google.com/spreadsheets/d/{id}/export?format=xlsx",
+    ),
+    "application/vnd.google-apps.presentation": (
+        ".pptx",
+        "https://docs.google.com/presentation/d/{id}/export?format=pptx",
+    ),
+}
+
+
 def parse_google_drive_link(url_or_id: str) -> Tuple[Optional[str], Optional[str]]:
-    import re
     s = (url_or_id or "").strip()
     if not s:
         return None, None
@@ -1291,6 +1347,10 @@ def parse_google_drive_link(url_or_id: str) -> Tuple[Optional[str], Optional[str
     for pat in (
         r"/folders/([a-zA-Z0-9_-]{15,})",
         r"/file/d/([a-zA-Z0-9_-]{15,})",
+        r"/document/d/([a-zA-Z0-9_-]{15,})",
+        r"/spreadsheets/d/([a-zA-Z0-9_-]{15,})",
+        r"/presentation/d/([a-zA-Z0-9_-]{15,})",
+        r"/drawings/d/([a-zA-Z0-9_-]{15,})",
         r"[?&]id=([a-zA-Z0-9_-]{15,})",
         r"^([a-zA-Z0-9_-]{15,})$",
     ):
@@ -1298,6 +1358,21 @@ def parse_google_drive_link(url_or_id: str) -> Tuple[Optional[str], Optional[str
         if m:
             return m.group(1), rk
     return None, rk
+
+
+def _detect_shared_url_kind(url_or_id: str) -> str:
+    s = (url_or_id or "").strip().lower()
+    if "/document/d/" in s:
+        return "document"
+    if "/spreadsheets/d/" in s:
+        return "spreadsheet"
+    if "/presentation/d/" in s:
+        return "presentation"
+    if "/file/d/" in s:
+        return "file"
+    if "/folders/" in s:
+        return "folder"
+    return "unknown"
 
 
 def parse_rfc3339_epoch(ts_str: Optional[str]) -> float:
@@ -1310,9 +1385,569 @@ def parse_rfc3339_epoch(ts_str: Optional[str]) -> float:
         return time.time()
 
 
+def _epoch_to_rfc3339(epoch_sec: Optional[float]) -> Optional[str]:
+    if not epoch_sec or epoch_sec <= 0:
+        return None
+    try:
+        dt = datetime.datetime.fromtimestamp(float(epoch_sec), tz=datetime.timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    except Exception:
+        return None
+
+
 def sanitize_filename(name: str) -> str:
-    cleaned = (name or "Untitled").replace("/", "_").replace("\0", "").strip()
+    cleaned = unicodedata.normalize("NFC", (name or "Untitled")).replace("/", "_").replace("\0", "").strip()
     return cleaned or "Untitled"
+
+
+def _decode_js_single_quoted_string(raw: str) -> str:
+    def _repl(match: re.Match) -> str:
+        tok = match.group(1)
+        if tok.startswith("x") or tok.startswith("u"):
+            return chr(int(tok[1:], 16))
+        return _JS_SIMPLE_ESCAPES.get(tok, tok)
+
+    decoded = _JS_ESCAPE_RE.sub(_repl, raw)
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in decoded):
+        try:
+            decoded = decoded.encode("utf-16", "surrogatepass").decode("utf-16")
+        except Exception:
+            pass
+    return decoded
+
+
+def _is_google_login_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url or "")
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        if host == "accounts.google.com" or host.endswith(".accounts.google.com"):
+            return True
+        if "/servicelogin" in path or "/v3/signin" in path:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _clean_google_page_title(raw_title: str) -> str:
+    title = html_lib.unescape(raw_title or "").strip()
+    for suffix in (
+        " - Google Drive",
+        " - Google Docs",
+        " - Google Sheets",
+        " - Google Slides",
+        " - Google Tài liệu",
+        " - Google Trang tính",
+        " - Google Trang trình bày",
+    ):
+        if title.endswith(suffix):
+            title = title[: -len(suffix)].strip()
+    return title
+
+
+def _extract_html_title_and_og(body: str) -> Tuple[Optional[str], Optional[str]]:
+    og_title: Optional[str] = None
+    page_title: Optional[str] = None
+    m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']*)["\']', body, re.IGNORECASE)
+    if not m_og:
+        m_og = re.search(r'<meta[^>]+content=["\']([^"\']*)["\'][^>]+property=["\']og:title["\']', body, re.IGNORECASE)
+    if m_og:
+        og_title = _clean_google_page_title(m_og.group(1))
+    m_title = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+    if m_title:
+        page_title = _clean_google_page_title(m_title.group(1))
+    return og_title, page_title
+
+
+def _is_access_denied_html(body: str, page_title: Optional[str]) -> bool:
+    t_low = (page_title or "").strip().lower()
+    if t_low in (
+        "google drive: sign-in",
+        "meet google drive",
+        "google drive - access denied",
+        "google drive -- page not found",
+        "google drive - page not found",
+        "error 404 (not found)!!1",
+        "error 403 (forbidden)!!1",
+    ):
+        return True
+    if "you need access" in t_low or "request access" in t_low or "access denied" in t_low:
+        return True
+    head_sample = body[:12000].lower()
+    if "window['_drive_ivd']" not in body.lower() and 'window["_drive_ivd"]' not in body.lower():
+        if "you need access" in head_sample or "requestaccess" in head_sample or "bạn cần có quyền truy cập" in head_sample:
+            return True
+    return False
+
+
+def _extract_resource_key_from_ivd_item(item: List[Any]) -> Optional[str]:
+    if len(item) > 114 and isinstance(item[114], str):
+        m = re.search(r"[?&]resourcekey=([a-zA-Z0-9_-]+)", item[114], re.IGNORECASE)
+        if m:
+            return m.group(1)
+    for elem in item:
+        if isinstance(elem, str) and "resourcekey=" in elem.lower():
+            m = re.search(r"[?&]resourcekey=([a-zA-Z0-9_-]+)", elem, re.IGNORECASE)
+            if m:
+                return m.group(1)
+    return None
+
+
+def _parse_drive_ivd_items(body: str) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    m = re.search(r"""window\[\s*['"]_DRIVE_ivd['"]\s*\]\s*=\s*'((?:\\.|[^'\\])*)'""", body)
+    if not m:
+        return None, None
+    try:
+        decoded = _decode_js_single_quoted_string(m.group(1))
+        parsed = json.loads(decoded)
+    except Exception:
+        return None, None
+
+    if not isinstance(parsed, list) or len(parsed) == 0:
+        return [], None
+
+    raw_items = parsed[0]
+    next_token = parsed[1] if len(parsed) > 1 and isinstance(parsed[1], str) and parsed[1] else None
+    if raw_items is None:
+        return [], next_token
+    if not isinstance(raw_items, list):
+        return None, next_token
+
+    items: List[Dict[str, Any]] = []
+    for entry in raw_items:
+        if not isinstance(entry, list) or len(entry) < 4:
+            continue
+        item_id = entry[0]
+        name = entry[2]
+        mime = entry[3]
+        if not isinstance(item_id, str) or not item_id:
+            continue
+        mtime_ms = entry[9] if len(entry) > 9 and isinstance(entry[9], (int, float)) else None
+        mtime_epoch = float(mtime_ms) / 1000.0 if (mtime_ms and mtime_ms > 0) else 0.0
+        size_val = 0
+        if len(entry) > 13 and entry[13] is not None:
+            try:
+                size_val = int(entry[13])
+            except (TypeError, ValueError):
+                size_val = 0
+        items.append(
+            {
+                "id": item_id,
+                "name": str(name or item_id),
+                "mimeType": str(mime or "application/octet-stream"),
+                "size": size_val,
+                "modifiedTime": _epoch_to_rfc3339(mtime_epoch),
+                "modifiedEpoch": mtime_epoch,
+                "resourceKey": _extract_resource_key_from_ivd_item(entry),
+            }
+        )
+    return items, next_token
+
+
+def _parse_embedded_folder_view_items(body: str) -> List[Dict[str, Any]]:
+    chunks = re.split(r'(?=<div\s+class="flip-entry"[^>]*id="entry-)', body)
+    items: List[Dict[str, Any]] = []
+    for chunk in chunks[1:]:
+        m_id = re.search(r'id="entry-([a-zA-Z0-9_-]+)"', chunk)
+        if not m_id:
+            continue
+        item_id = m_id.group(1)
+        m_href = re.search(r'<a[^>]+href="([^"]+)"', chunk)
+        href = html_lib.unescape(m_href.group(1)) if m_href else ""
+        m_title = re.search(r'class="flip-entry-title"[^>]*>(.*?)</div>', chunk, re.DOTALL)
+        name = html_lib.unescape(m_title.group(1)).strip() if m_title else item_id
+
+        href_low = href.lower()
+        if "/folders/" in href_low:
+            mime = "application/vnd.google-apps.folder"
+        elif "/document/d/" in href_low:
+            mime = "application/vnd.google-apps.document"
+        elif "/spreadsheets/d/" in href_low:
+            mime = "application/vnd.google-apps.spreadsheet"
+        elif "/presentation/d/" in href_low:
+            mime = "application/vnd.google-apps.presentation"
+        else:
+            mime = "application/octet-stream"
+
+        rk_m = re.search(r"[?&]resourcekey=([a-zA-Z0-9_-]+)", href, re.IGNORECASE)
+        items.append(
+            {
+                "id": item_id,
+                "name": name,
+                "mimeType": mime,
+                "size": 0,
+                "modifiedTime": None,
+                "modifiedEpoch": 0.0,
+                "resourceKey": rk_m.group(1) if rk_m else None,
+            }
+        )
+    return items
+
+
+def _public_web_get(url: str, timeout: float = 20.0) -> Tuple[int, str, str]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": PUBLIC_WEB_USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        body = resp.read().decode("utf-8", errors="replace")
+        return int(getattr(resp, "status", 200)), final_url, body
+
+
+def _extract_download_confirm_url(html_body: str, base_url: str) -> Optional[str]:
+    m_form = re.search(r"<form\b([^>]*)>(.*?)</form>", html_body, re.IGNORECASE | re.DOTALL)
+    for m in re.finditer(r"<form\b([^>]*)>(.*?)</form>", html_body, re.IGNORECASE | re.DOTALL):
+        attrs = m.group(1)
+        if 'download-form' in attrs.lower() or "usercontent.google.com/download" in attrs.lower():
+            m_form = m
+            break
+    if m_form:
+        attrs = m_form.group(1)
+        inner = m_form.group(2)
+        m_act = re.search(r'action=["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        if m_act:
+            action_url = html_lib.unescape(m_act.group(1))
+            params: List[Tuple[str, str]] = []
+            for inp in re.finditer(r"<input\b([^>]*)>", inner, re.IGNORECASE):
+                ia = inp.group(1)
+                m_type = re.search(r'type=["\']([^"\']+)["\']', ia, re.IGNORECASE)
+                if m_type and m_type.group(1).lower() not in ("hidden", "text"):
+                    continue
+                m_name = re.search(r'name=["\']([^"\']+)["\']', ia, re.IGNORECASE)
+                m_val = re.search(r'value=["\']([^"\']*)["\']', ia, re.IGNORECASE)
+                if m_name:
+                    params.append(
+                        (
+                            html_lib.unescape(m_name.group(1)),
+                            html_lib.unescape(m_val.group(1)) if m_val else "",
+                        )
+                    )
+            if params:
+                resolved = urllib.parse.urljoin(base_url, action_url)
+                sep = "&" if "?" in resolved else "?"
+                return resolved + sep + urllib.parse.urlencode(params)
+
+    m_href = re.search(r'href=["\']([^"\']*export=download[^"\']*confirm=[^"\']+)["\']', html_body, re.IGNORECASE)
+    if m_href:
+        return urllib.parse.urljoin(base_url, html_lib.unescape(m_href.group(1)))
+
+    m_tok = re.search(r'confirm=([0-9A-Za-z_-]+)', html_body)
+    if m_tok and "export=download" in base_url:
+        parsed = urllib.parse.urlparse(base_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        qs["confirm"] = [m_tok.group(1)]
+        return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(qs, doseq=True)))
+
+    return None
+
+
+def _list_public_folder_items(folder_id: str, folder_rk: Optional[str] = None) -> List[Dict[str, Any]]:
+    folder_url = f"https://drive.google.com/drive/folders/{folder_id}?hl=en"
+    if folder_rk:
+        folder_url += "&" + urllib.parse.urlencode({"resourcekey": folder_rk})
+
+    _, final_url, body = _public_web_get(folder_url, timeout=25.0)
+    if _is_google_login_url(final_url):
+        raise urllib.error.HTTPError(final_url, 403, "Google Drive folder requires sign-in", {}, None)
+
+    _, page_title = _extract_html_title_and_og(body)
+    if _is_access_denied_html(body, page_title):
+        raise urllib.error.HTTPError(final_url, 403, "Google Drive folder access denied", {}, None)
+
+    ivd_items, next_token = _parse_drive_ivd_items(body)
+    items: List[Dict[str, Any]] = list(ivd_items) if ivd_items is not None else []
+    seen_ids: Set[str] = {it["id"] for it in items}
+
+    # Supplement with embeddedfolderview when folder has >50 items (paginated) or _DRIVE_ivd was absent
+    if ivd_items is None or next_token:
+        emb_url = f"https://drive.google.com/embeddedfolderview?id={folder_id}"
+        if folder_rk:
+            emb_url += "&" + urllib.parse.urlencode({"resourcekey": folder_rk})
+        emb_url += "#list"
+        try:
+            _, emb_final, emb_body = _public_web_get(emb_url, timeout=25.0)
+            if not _is_google_login_url(emb_final):
+                for emb_item in _parse_embedded_folder_view_items(emb_body):
+                    if emb_item["id"] not in seen_ids:
+                        seen_ids.add(emb_item["id"])
+                        items.append(emb_item)
+        except Exception:
+            if ivd_items is None:
+                raise
+
+    return items
+
+
+def _download_public_stream(
+    item_id: str,
+    dst_file: str,
+    mtime: float,
+    mime_type: str = "",
+    item_rk: Optional[str] = None,
+) -> bool:
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    req_headers = {
+        "User-Agent": PUBLIC_WEB_USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    if mime_type in PUBLIC_WORKSPACE_EXPORT_URLS:
+        _, tmpl = PUBLIC_WORKSPACE_EXPORT_URLS[mime_type]
+        dl_url = tmpl.format(id=item_id)
+        if item_rk:
+            dl_url += "&" + urllib.parse.urlencode({"resourcekey": item_rk})
+    else:
+        params: Dict[str, str] = {"id": item_id, "export": "download", "confirm": "t"}
+        if item_rk:
+            params["resourcekey"] = item_rk
+        dl_url = "https://drive.usercontent.google.com/download?" + urllib.parse.urlencode(params)
+
+    os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+    tmp_dst = os.path.join(os.path.dirname(dst_file), f".drivebar_sync_tmp_{uuid.uuid4().hex}")
+    dst_ext = os.path.splitext(dst_file)[1].lower()
+
+    def _is_unexpected_html(resp: Any) -> bool:
+        if _is_google_login_url(resp.geturl()):
+            return True
+        ct = (resp.headers.get("Content-Type") or "").lower()
+        cd = (resp.headers.get("Content-Disposition") or "").lower()
+        if ct.startswith("text/html") and "attachment" not in cd and dst_ext not in (".html", ".htm"):
+            return True
+        return False
+
+    try:
+        req = urllib.request.Request(dl_url, headers=req_headers, method="GET")
+        with opener.open(req, timeout=90) as resp:
+            if _is_google_login_url(resp.geturl()):
+                return False
+            ct = (resp.headers.get("Content-Type") or "").lower()
+            cd = (resp.headers.get("Content-Disposition") or "").lower()
+            if ct.startswith("text/html") and "attachment" not in cd:
+                html_bytes = resp.read(512 * 1024)
+                html_text = html_bytes.decode("utf-8", errors="replace")
+                confirm_url = _extract_download_confirm_url(html_text, resp.geturl())
+                if confirm_url:
+                    req2 = urllib.request.Request(confirm_url, headers=req_headers, method="GET")
+                    with opener.open(req2, timeout=120) as resp2:
+                        if _is_unexpected_html(resp2):
+                            return False
+                        with open(tmp_dst, "wb") as out_f:
+                            shutil.copyfileobj(resp2, out_f)
+                elif dst_ext in (".html", ".htm") and "google drive" not in html_text[:2048].lower():
+                    with open(tmp_dst, "wb") as out_f:
+                        out_f.write(html_bytes)
+                else:
+                    return False
+            else:
+                with open(tmp_dst, "wb") as out_f:
+                    shutil.copyfileobj(resp, out_f)
+
+        eff_mtime = mtime if (mtime and mtime > 0) else time.time()
+        os.utime(tmp_dst, (eff_mtime, eff_mtime))
+        os.replace(tmp_dst, dst_file)
+        os.utime(dst_file, (eff_mtime, eff_mtime))
+        return True
+    except Exception as exc:
+        LOGGER.warning("Public download failed for %s -> %s: %s", item_id, dst_file, exc)
+        if os.path.exists(tmp_dst):
+            try:
+                os.remove(tmp_dst)
+            except OSError:
+                pass
+        return False
+
+
+def _inspect_public_shared_url(
+    url_or_id: str,
+    fid: str,
+    rk: Optional[str],
+    had_oauth_token: bool = False,
+) -> Dict[str, Any]:
+    kind = _detect_shared_url_kind(url_or_id)
+    rk_qs = ("&" + urllib.parse.urlencode({"resourcekey": rk})) if rk else ""
+
+    if kind == "document":
+        probe_candidates = [
+            (f"https://docs.google.com/document/d/{fid}/edit?hl=en{rk_qs}", "application/vnd.google-apps.document"),
+        ]
+    elif kind == "spreadsheet":
+        probe_candidates = [
+            (f"https://docs.google.com/spreadsheets/d/{fid}/edit?hl=en{rk_qs}", "application/vnd.google-apps.spreadsheet"),
+        ]
+    elif kind == "presentation":
+        probe_candidates = [
+            (f"https://docs.google.com/presentation/d/{fid}/edit?hl=en{rk_qs}", "application/vnd.google-apps.presentation"),
+        ]
+    elif kind == "file":
+        probe_candidates = [
+            (f"https://drive.google.com/file/d/{fid}/view?hl=en{rk_qs}", "application/octet-stream"),
+        ]
+    elif kind == "folder":
+        probe_candidates = [
+            (f"https://drive.google.com/drive/folders/{fid}?hl=en{rk_qs}", "application/vnd.google-apps.folder"),
+        ]
+    else:
+        probe_candidates = [
+            (f"https://drive.google.com/drive/folders/{fid}?hl=en{rk_qs}", "application/vnd.google-apps.folder"),
+            (f"https://drive.google.com/file/d/{fid}/view?hl=en{rk_qs}", "application/octet-stream"),
+        ]
+
+    last_http_code: Optional[int] = None
+    last_err: Optional[str] = None
+
+    for probe_url, expected_mime in probe_candidates:
+        try:
+            _, final_url, body = _public_web_get(probe_url, timeout=15.0)
+        except urllib.error.HTTPError as he:
+            last_http_code = he.code
+            if he.code == 404 and len(probe_candidates) > 1 and expected_mime == "application/vnd.google-apps.folder":
+                continue
+            is_broken = he.code in (401, 403, 404)
+            return {
+                "ok": False,
+                "isBroken": is_broken,
+                "httpCode": he.code,
+                "accessMode": "public_web",
+                "folderId": fid,
+                "resourceKey": rk,
+                "folderName": None,
+                "ownerName": None,
+                "errorMessage": (
+                    "⚠️ Link Google Drive không tồn tại hoặc đã bị xóa."
+                    if he.code == 404
+                    else (
+                        "⚠️ Link Google Drive đã bị khóa hoặc thu hồi quyền truy cập."
+                        if is_broken
+                        else f"Lỗi kết nối Google Drive ({he.code})."
+                    )
+                ),
+            }
+        except Exception as exc:
+            last_err = str(exc)
+            return {
+                "ok": False,
+                "isBroken": False,
+                "accessMode": "public_web",
+                "folderId": fid,
+                "resourceKey": rk,
+                "folderName": None,
+                "ownerName": None,
+                "errorMessage": f"Không thể kết nối tới Google Drive: {last_err}",
+            }
+
+        if _is_google_login_url(final_url):
+            msg = (
+                "⚠️ Link Google Drive đã bị khóa hoặc thu hồi quyền truy cập."
+                if had_oauth_token
+                else "⚠️ Link không ở chế độ công khai (đã bị khóa hoặc chỉ chia sẻ riêng tư cho tài khoản cần đăng nhập)."
+            )
+            return {
+                "ok": False,
+                "isBroken": True,
+                "httpCode": 403,
+                "accessMode": "public_web",
+                "folderId": fid,
+                "resourceKey": rk,
+                "folderName": None,
+                "ownerName": None,
+                "errorMessage": msg,
+            }
+
+        og_title, page_title = _extract_html_title_and_og(body)
+        if _is_access_denied_html(body, page_title):
+            return {
+                "ok": False,
+                "isBroken": True,
+                "httpCode": 403,
+                "accessMode": "public_web",
+                "folderId": fid,
+                "resourceKey": rk,
+                "folderName": None,
+                "ownerName": None,
+                "errorMessage": "⚠️ Link Google Drive đã bị khóa hoặc yêu cầu quyền truy cập.",
+            }
+
+        resolved_mime = expected_mime
+        if "/file/d/" in final_url.lower():
+            resolved_mime = "application/octet-stream"
+        elif "/document/d/" in final_url.lower():
+            resolved_mime = "application/vnd.google-apps.document"
+        elif "/spreadsheets/d/" in final_url.lower():
+            resolved_mime = "application/vnd.google-apps.spreadsheet"
+        elif "/presentation/d/" in final_url.lower():
+            resolved_mime = "application/vnd.google-apps.presentation"
+
+        if resolved_mime == "application/vnd.google-apps.folder":
+            ivd_items, _ = _parse_drive_ivd_items(body)
+            if ivd_items is None:
+                # Verify via embeddedfolderview before trusting folder accessibility
+                emb_url = f"https://drive.google.com/embeddedfolderview?id={fid}{rk_qs}#list"
+                try:
+                    _, emb_final, emb_body = _public_web_get(emb_url, timeout=15.0)
+                    if _is_google_login_url(emb_final) or "flip-entries" not in emb_body:
+                        return {
+                            "ok": False,
+                            "isBroken": True,
+                            "httpCode": 403,
+                            "accessMode": "public_web",
+                            "folderId": fid,
+                            "resourceKey": rk,
+                            "folderName": None,
+                            "ownerName": None,
+                            "errorMessage": "⚠️ Link thư mục Google Drive đã bị khóa hoặc không truy cập công khai được.",
+                        }
+                except urllib.error.HTTPError as he:
+                    return {
+                        "ok": False,
+                        "isBroken": he.code in (401, 403, 404),
+                        "httpCode": he.code,
+                        "accessMode": "public_web",
+                        "folderId": fid,
+                        "resourceKey": rk,
+                        "folderName": None,
+                        "ownerName": None,
+                        "errorMessage": "⚠️ Link thư mục Google Drive đã bị khóa hoặc thu hồi quyền truy cập.",
+                    }
+
+        raw_name = og_title or page_title or f"Shared_{fid[:8]}"
+        if raw_name.lower() in ("google drive", "untitled", ""):
+            raw_name = f"Shared_{fid[:8]}"
+        folder_name = sanitize_filename(raw_name)
+        sug_local = os.path.abspath(os.path.expanduser(f"~/Documents/antigravity/00. Shared_GDrive/{folder_name}"))
+        sug_drive = os.path.join(find_my_drive_root(), "00. Antigravity_Sync", "00. Shared_GDrive", folder_name)
+        return {
+            "ok": True,
+            "isBroken": False,
+            "accessMode": "public_web",
+            "folderId": fid,
+            "resourceKey": rk,
+            "folderName": folder_name,
+            "mimeType": resolved_mime,
+            "modifiedTime": None,
+            "ownerName": None,
+            "suggestedLocalPath": sug_local,
+            "suggestedDrivePath": sug_drive,
+            "errorMessage": None,
+        }
+
+    return {
+        "ok": False,
+        "isBroken": last_http_code in (401, 403, 404),
+        "httpCode": last_http_code,
+        "accessMode": "public_web",
+        "folderId": fid,
+        "resourceKey": rk,
+        "folderName": None,
+        "ownerName": None,
+        "errorMessage": last_err or "Không thể kiểm tra link Google Drive.",
+    }
 
 
 def inspect_remote_shared_folder(url_or_id: str) -> Dict[str, Any]:
@@ -1321,6 +1956,7 @@ def inspect_remote_shared_folder(url_or_id: str) -> Dict[str, Any]:
         return {
             "ok": False,
             "isBroken": False,
+            "accessMode": None,
             "folderId": None,
             "folderName": None,
             "ownerName": None,
@@ -1329,14 +1965,8 @@ def inspect_remote_shared_folder(url_or_id: str) -> Dict[str, Any]:
 
     tok = get_valid_oauth_token("personal") or get_valid_oauth_token("system")
     if not tok:
-        return {
-            "ok": False,
-            "isBroken": False,
-            "folderId": fid,
-            "folderName": None,
-            "ownerName": None,
-            "errorMessage": "Không tìm thấy token OAuth Google Drive hợp lệ.",
-        }
+        # No OAuth configured on this Mac -> automatically use public web inspection
+        return _inspect_public_shared_url(url_or_id, fid, rk, had_oauth_token=False)
 
     headers = {"Authorization": f"Bearer {tok}"}
     if rk:
@@ -1354,6 +1984,7 @@ def inspect_remote_shared_folder(url_or_id: str) -> Dict[str, Any]:
             return {
                 "ok": False,
                 "isBroken": True,
+                "accessMode": "oauth",
                 "folderId": fid,
                 "folderName": meta.get("name"),
                 "ownerName": None,
@@ -1371,6 +2002,7 @@ def inspect_remote_shared_folder(url_or_id: str) -> Dict[str, Any]:
         return {
             "ok": True,
             "isBroken": False,
+            "accessMode": "oauth",
             "folderId": fid,
             "resourceKey": rk,
             "folderName": folder_name,
@@ -1382,11 +2014,17 @@ def inspect_remote_shared_folder(url_or_id: str) -> Dict[str, Any]:
             "errorMessage": None,
         }
     except urllib.error.HTTPError as he:
+        # If OAuth token expired/lacks scope/wrong account, still check if link is publicly accessible!
+        if he.code in (401, 403, 404):
+            pub_res = _inspect_public_shared_url(url_or_id, fid, rk, had_oauth_token=True)
+            if pub_res.get("ok"):
+                return pub_res
         is_broken = he.code in (401, 403, 404)
         return {
             "ok": False,
             "isBroken": is_broken,
             "httpCode": he.code,
+            "accessMode": "oauth",
             "folderId": fid,
             "folderName": None,
             "ownerName": None,
@@ -1400,27 +2038,12 @@ def inspect_remote_shared_folder(url_or_id: str) -> Dict[str, Any]:
         return {
             "ok": False,
             "isBroken": False,
+            "accessMode": "oauth",
             "folderId": fid,
             "folderName": None,
             "ownerName": None,
             "errorMessage": str(e),
         }
-
-
-GOOGLE_WORKSPACE_EXPORTS = {
-    "application/vnd.google-apps.document": (
-        ".docx",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ),
-    "application/vnd.google-apps.spreadsheet": (
-        ".xlsx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ),
-    "application/vnd.google-apps.presentation": (
-        ".pptx",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    ),
-}
 
 
 def _load_remote_folder_cache(fid: str) -> Dict[str, Any]:
@@ -1446,9 +2069,11 @@ def sync_remote_shared_folder(
     local_path: str,
     drive_mirror_path: Optional[str] = None,
     force_full: bool = False,
+    prefetched_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Additive & Update-Only sync from a shared Google Drive folder URL to local_path (and optional drive_mirror_path).
+    Supports BOTH OAuth Drive API v3 and unauthenticated Public Web mode automatically.
     NEVER deletes local files even if removed remotely or if the shared link is locked/revoked.
     Caches folder modifiedTime values and uses exponential backoff on 429/5xx.
     """
@@ -1478,7 +2103,7 @@ def sync_remote_shared_folder(
             "errorMessage": None,
         }
 
-    info = inspect_remote_shared_folder(remote_url)
+    info = prefetched_info if prefetched_info is not None else inspect_remote_shared_folder(remote_url)
     if not info.get("ok"):
         _, l_files = scan_tree(local_path, is_cloud=False)
         total_files = len(l_files)
@@ -1514,16 +2139,25 @@ def sync_remote_shared_folder(
 
     fid = info["folderId"]
     rk = info.get("resourceKey")
-    tok = get_valid_oauth_token("personal") or get_valid_oauth_token("system")
-    headers = {"Authorization": f"Bearer {tok}"}
-    if rk:
-        headers["X-Goog-Drive-Resource-Keys"] = f"{fid}/{rk}"
+    access_mode = info.get("accessMode") or "oauth"
+    use_public_web = (access_mode == "public_web")
+    headers: Dict[str, str] = {}
+    if not use_public_web:
+        tok = get_valid_oauth_token("personal") or get_valid_oauth_token("system")
+        if not tok:
+            use_public_web = True
+        else:
+            headers = {"Authorization": f"Bearer {tok}"}
+            if rk:
+                headers["X-Goog-Drive-Resource-Keys"] = f"{fid}/{rk}"
 
     folder_mtimes: Dict[str, str] = dict(rcache.get("folderModifiedTimes") or {})
     downloaded_count = 0
     copied_to_drive = 0
+    failed_items: List[str] = []
+    visited_folders: Set[str] = set()
 
-    def _download_stream(
+    def _download_oauth_stream(
         download_url: str,
         dst_file: str,
         mtime: float,
@@ -1537,13 +2171,14 @@ def sync_remote_shared_folder(
         tmp_dst = os.path.join(os.path.dirname(dst_file), f".drivebar_sync_tmp_{uuid.uuid4().hex}")
         try:
             req = urllib.request.Request(download_url, headers=req_headers, method="GET")
-            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_dst, "wb") as out_f:
+            with urllib.request.urlopen(req, timeout=90) as resp, open(tmp_dst, "wb") as out_f:
                 shutil.copyfileobj(resp, out_f)
             os.utime(tmp_dst, (mtime, mtime))
             os.replace(tmp_dst, dst_file)
             os.utime(dst_file, (mtime, mtime))
             return True
-        except Exception:
+        except Exception as exc:
+            LOGGER.warning("OAuth download failed for %s -> %s: %s", item_id, dst_file, exc)
             if os.path.exists(tmp_dst):
                 try:
                     os.remove(tmp_dst)
@@ -1551,9 +2186,29 @@ def sync_remote_shared_folder(
                     pass
             return False
 
-    def _sync_folder_recursive(remote_folder_id: str, cur_local_dir: str, folder_rk: Optional[str] = None) -> None:
-        nonlocal downloaded_count
-        os.makedirs(cur_local_dir, exist_ok=True)
+    def _download_item(
+        item_id: str,
+        dst_file: str,
+        mtime: float,
+        mime: str,
+        item_rk: Optional[str] = None,
+    ) -> bool:
+        if use_public_web:
+            return _download_public_stream(item_id, dst_file, mtime, mime_type=mime, item_rk=item_rk)
+        if mime in GOOGLE_WORKSPACE_EXPORTS:
+            _, export_mime = GOOGLE_WORKSPACE_EXPORTS[mime]
+            exp_url = (
+                f"https://www.googleapis.com/drive/v3/files/{item_id}/export?"
+                + urllib.parse.urlencode({"mimeType": export_mime})
+            )
+            return _download_oauth_stream(exp_url, dst_file, mtime, item_rk, item_id)
+        dl_url = f"https://www.googleapis.com/drive/v3/files/{item_id}?alt=media&supportsAllDrives=true"
+        return _download_oauth_stream(dl_url, dst_file, mtime, item_rk, item_id)
+
+    def _list_folder_children(remote_folder_id: str, folder_rk: Optional[str] = None) -> List[Dict[str, Any]]:
+        if use_public_web:
+            return _list_public_folder_items(remote_folder_id, folder_rk=folder_rk)
+        items: List[Dict[str, Any]] = []
         page_token = None
         while True:
             q_str = f"'{remote_folder_id}' in parents and trashed = false"
@@ -1573,75 +2228,113 @@ def sync_remote_shared_folder(
             req = urllib.request.Request(list_url, headers=req_headers, method="GET")
             with urllib.request.urlopen(req, timeout=25) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-
-            for item in data.get("files", []):
-                item_id = item.get("id")
-                raw_name = sanitize_filename(item.get("name") or item_id)
-                mime = item.get("mimeType") or ""
-                item_rk = item.get("resourceKey")
-                item_mtime_str = item.get("modifiedTime") or ""
-                remote_mtime = parse_rfc3339_epoch(item_mtime_str)
-
-                if mime == "application/vnd.google-apps.folder":
-                    sub_local = os.path.join(cur_local_dir, raw_name)
-                    _sync_folder_recursive(item_id, sub_local, item_rk)
-                    if item_id and item_mtime_str:
-                        folder_mtimes[item_id] = item_mtime_str
-                elif mime in GOOGLE_WORKSPACE_EXPORTS:
-                    ext, export_mime = GOOGLE_WORKSPACE_EXPORTS[mime]
-                    fname = raw_name if raw_name.lower().endswith(ext) else (raw_name + ext)
-                    dst_file = os.path.join(cur_local_dir, fname)
-                    need_dl = True
-                    if os.path.exists(dst_file):
-                        st = os.stat(dst_file)
-                        if st.st_mtime >= remote_mtime - 2.0 and st.st_size > 0:
-                            need_dl = False
-                    if need_dl:
-                        exp_url = (
-                            f"https://www.googleapis.com/drive/v3/files/{item_id}/export?"
-                            + urllib.parse.urlencode({"mimeType": export_mime})
-                        )
-                        if _download_stream(exp_url, dst_file, remote_mtime, item_rk, item_id):
-                            downloaded_count += 1
-                elif not mime.startswith("application/vnd.google-apps."):
-                    dst_file = os.path.join(cur_local_dir, raw_name)
-                    remote_size = int(item.get("size") or 0)
-                    need_dl = True
-                    if os.path.exists(dst_file):
-                        st = os.stat(dst_file)
-                        if abs(st.st_mtime - remote_mtime) <= 2.0 and (remote_size == 0 or st.st_size == remote_size):
-                            need_dl = False
-                    if need_dl:
-                        dl_url = f"https://www.googleapis.com/drive/v3/files/{item_id}?alt=media&supportsAllDrives=true"
-                        if _download_stream(dl_url, dst_file, remote_mtime, item_rk, item_id):
-                            downloaded_count += 1
-
+            items.extend(data.get("files", []))
             page_token = data.get("nextPageToken")
             if not page_token:
                 break
+        return items
+
+    def _sync_folder_recursive(remote_folder_id: str, cur_local_dir: str, folder_rk: Optional[str] = None) -> None:
+        nonlocal downloaded_count
+        if remote_folder_id in visited_folders:
+            return
+        visited_folders.add(remote_folder_id)
+        os.makedirs(cur_local_dir, exist_ok=True)
+
+        children = _list_folder_children(remote_folder_id, folder_rk=folder_rk)
+        for item in children:
+            item_id = item.get("id")
+            if not item_id:
+                continue
+            raw_name = sanitize_filename(item.get("name") or item_id)
+            mime = item.get("mimeType") or ""
+            item_rk = item.get("resourceKey") or folder_rk
+            item_mtime_str = item.get("modifiedTime") or ""
+            raw_epoch = item.get("modifiedEpoch")
+            if isinstance(raw_epoch, (int, float)) and raw_epoch > 0:
+                remote_mtime = float(raw_epoch)
+                has_remote_mtime = True
+            elif item_mtime_str:
+                remote_mtime = parse_rfc3339_epoch(item_mtime_str)
+                has_remote_mtime = True
+            else:
+                remote_mtime = time.time()
+                has_remote_mtime = False
+
+            if mime == "application/vnd.google-apps.folder":
+                sub_local = os.path.join(cur_local_dir, raw_name)
+                _sync_folder_recursive(item_id, sub_local, item_rk)
+                if item_id and item_mtime_str:
+                    folder_mtimes[item_id] = item_mtime_str
+            elif mime in GOOGLE_WORKSPACE_EXPORTS:
+                ext, _ = GOOGLE_WORKSPACE_EXPORTS[mime]
+                fname = raw_name if raw_name.lower().endswith(ext) else (raw_name + ext)
+                dst_file = os.path.join(cur_local_dir, fname)
+                need_dl = True
+                if os.path.exists(dst_file):
+                    st = os.stat(dst_file)
+                    if st.st_size > 0 and (not has_remote_mtime or st.st_mtime >= remote_mtime - 2.0):
+                        need_dl = False
+                if need_dl:
+                    if _download_item(item_id, dst_file, remote_mtime, mime, item_rk):
+                        downloaded_count += 1
+                    else:
+                        failed_items.append(fname)
+            elif not mime.startswith("application/vnd.google-apps."):
+                dst_file = os.path.join(cur_local_dir, raw_name)
+                remote_size = int(item.get("size") or 0)
+                need_dl = True
+                if os.path.exists(dst_file):
+                    st = os.stat(dst_file)
+                    if has_remote_mtime:
+                        if abs(st.st_mtime - remote_mtime) <= 2.0 and (remote_size == 0 or st.st_size == remote_size):
+                            need_dl = False
+                    elif st.st_size > 0 and (remote_size == 0 or st.st_size == remote_size):
+                        need_dl = False
+                if need_dl:
+                    if _download_item(item_id, dst_file, remote_mtime, mime, item_rk):
+                        downloaded_count += 1
+                    else:
+                        failed_items.append(raw_name)
 
     try:
-        if info.get("mimeType") == "application/vnd.google-apps.folder":
+        root_mime = info.get("mimeType") or "application/vnd.google-apps.folder"
+        if root_mime == "application/vnd.google-apps.folder":
             _sync_folder_recursive(fid, local_path, rk)
             if info.get("modifiedTime"):
                 folder_mtimes[fid] = info["modifiedTime"]
-        else:
-            fname = info.get("folderName") or f"Shared_{fid[:8]}"
+        elif root_mime in GOOGLE_WORKSPACE_EXPORTS:
+            ext, _ = GOOGLE_WORKSPACE_EXPORTS[root_mime]
+            base_name = sanitize_filename(info.get("folderName") or f"Shared_{fid[:8]}")
+            fname = base_name if base_name.lower().endswith(ext) else (base_name + ext)
             dst_file = os.path.join(local_path, fname)
-            dl_url = f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media&supportsAllDrives=true"
-            if _download_stream(dl_url, dst_file, time.time(), rk, fid):
+            if _download_item(fid, dst_file, time.time(), root_mime, rk):
                 downloaded_count += 1
+            else:
+                failed_items.append(fname)
+        else:
+            fname = sanitize_filename(info.get("folderName") or f"Shared_{fid[:8]}")
+            dst_file = os.path.join(local_path, fname)
+            if _download_item(fid, dst_file, time.time(), root_mime, rk):
+                downloaded_count += 1
+            else:
+                failed_items.append(fname)
     except urllib.error.HTTPError as he:
+        is_broken = he.code in (401, 403, 404)
         if he.code in (429, 500, 502, 503, 504):
             fails = int(rcache.get("failCount", 0)) + 1
             rcache["failCount"] = fails
             rcache["backoffUntil"] = time.time() + min(3600, 60 * (2 ** min(fails, 6)))
             _save_remote_folder_cache(fid, rcache)
+        if is_broken:
+            set_finder_badge(local_path, "broken")
+            if drive_mirror_path and os.path.exists(drive_mirror_path) and drive_mirror_path != local_path:
+                set_finder_badge(drive_mirror_path, "broken")
         _, l_files = scan_tree(local_path, is_cloud=False)
         return {
             "ok": False,
-            "status": "error",
-            "isBrokenLink": False,
+            "status": "broken_link" if is_broken else "error",
+            "isBrokenLink": is_broken,
             "copiedToDrive": 0,
             "copiedToLocal": downloaded_count,
             "trashedCount": 0,
@@ -1699,9 +2392,14 @@ def sync_remote_shared_folder(
     set_finder_badge(local_path, "synced")
     total_files = len(l_files)
     total_bytes = sum(m["size"] for m in l_files.values())
+    partial_err: Optional[str] = None
+    if failed_items:
+        sample = ", ".join(failed_items[:3])
+        partial_err = f"Không tải được {len(failed_items)} tệp ({sample})."
+    ok_flag = not (failed_items and total_files == 0)
     return {
-        "ok": True,
-        "status": "ok",
+        "ok": ok_flag,
+        "status": "ok" if ok_flag else "error",
         "isBrokenLink": False,
         "copiedToDrive": copied_to_drive,
         "copiedToLocal": downloaded_count,
@@ -1714,7 +2412,7 @@ def sync_remote_shared_folder(
         "folderId": fid,
         "folderName": info.get("folderName"),
         "ownerName": info.get("ownerName"),
-        "errorMessage": None,
+        "errorMessage": partial_err,
     }
 
 
@@ -1767,7 +2465,11 @@ def sync_pair_by_dict(
                 "syncedAt": float(last_ts),
                 "errorMessage": p.get("lastError"),
             }
-        rep = sync_remote_shared_folder(remote_url, l_path, d_path, force_full=force_remote)
+        set_pair_running_flag(pid, True)
+        try:
+            rep = sync_remote_shared_folder(remote_url, l_path, d_path, force_full=force_remote)
+        finally:
+            set_pair_running_flag(pid, False)
     else:
         rep = sync_single_pair(
             local_path=l_path,
@@ -1887,11 +2589,12 @@ def upsert_and_sync_shared_url(
             or normalize_abs_path(f"~/Documents/antigravity/00. Shared_GDrive/{folder_name}")
         )
     )
-    std_drive = (
-        normalize_abs_path(drive_path)
-        if drive_path
-        else (info.get("suggestedDrivePath") or suggested_drive_target(std_local))
-    )
+    if drive_path:
+        std_drive = normalize_abs_path(drive_path)
+    elif "/Library/CloudStorage/GoogleDrive-" in std_local:
+        std_drive = std_local
+    else:
+        std_drive = info.get("suggestedDrivePath") or suggested_drive_target(std_local)
 
     now_ts = time.time()
     with locked_pairs_file():
@@ -1940,7 +2643,17 @@ def upsert_and_sync_shared_url(
         _write_pairs_unlocked(pairs)
         pair_snapshot = dict(target_pair)
 
-    rep = sync_remote_shared_folder(remote_url, std_local, std_drive, force_full=True)
+    set_pair_running_flag(pair_snapshot["id"], True)
+    try:
+        rep = sync_remote_shared_folder(
+            remote_url,
+            std_local,
+            std_drive,
+            force_full=True,
+            prefetched_info=info,
+        )
+    finally:
+        set_pair_running_flag(pair_snapshot["id"], False)
 
     with locked_pairs_file():
         pairs, _ = _decode_raw_pairs_unlocked()

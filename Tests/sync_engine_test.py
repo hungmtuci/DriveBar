@@ -561,6 +561,209 @@ class SyncEngineTestCase(unittest.TestCase):
         st_data = json.loads(state_file.read_text(encoding="utf-8"))
         self.assertIn("sha1", st_data["files"]["perm.txt"])
 
+    # ------------------------------------------------------------
+    # 14. Public Google Drive HTML/IVD/Embedded/Confirm parsing (Vietnamese UTF-8 safe)
+    # ------------------------------------------------------------
+    def test_14_public_drive_ivd_and_embedded_parsing(self) -> None:
+        # Simulate Google Drive window['_DRIVE_ivd'] with \x22 escapes and raw Vietnamese UTF-8
+        ivd_payload = [
+            [
+                [
+                    "SUBFOLDER_ID_1234567",
+                    ["ROOT_ID_1234567890"],
+                    "Bản sắc nghề nghiệp - Hường ",
+                    "application/vnd.google-apps.folder",
+                    None, None, None, None, None,
+                    1796007843004,
+                ],
+                [
+                    "FILE_ID_123456789012",
+                    ["ROOT_ID_1234567890"],
+                    "Biên bản đề tài.pdf",
+                    "application/pdf",
+                    None, None, None, None, None,
+                    1796008029905,
+                    None, None, None,
+                    226562,
+                ],
+            ],
+            "NEXT_PAGE_TOKEN_XYZ",
+        ]
+        js_encoded = json.dumps(ivd_payload, ensure_ascii=False).replace('"', r"\x22").replace("/", r"\/")
+        html_doc = f"<html><head><title>Đề tài cơ sở 2026 - Google Drive</title></head><body><script>window['_DRIVE_ivd'] = '{js_encoded}';</script></body></html>"
+
+        items, next_tok = sync_mod._parse_drive_ivd_items(html_doc)
+        self.assertIsNotNone(items)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(next_tok, "NEXT_PAGE_TOKEN_XYZ")
+        self.assertEqual(items[0]["name"], "Bản sắc nghề nghiệp - Hường ")
+        self.assertEqual(items[0]["mimeType"], "application/vnd.google-apps.folder")
+        self.assertEqual(items[1]["name"], "Biên bản đề tài.pdf")
+        self.assertEqual(items[1]["size"], 226562)
+        self.assertAlmostEqual(items[1]["modifiedEpoch"], 1796008029.905, places=2)
+
+        # Embedded folder view parsing (folder, doc, binary file + resourcekey)
+        emb_html = (
+            '<div class="flip-entries">'
+            '<div class="flip-entry" id="entry-EXTRA_DOC_123456789"><div class="flip-entry-info">'
+            '<a href="https://docs.google.com/document/d/EXTRA_DOC_123456789/edit?resourcekey=0-abcXYZ">'
+            '<div class="flip-entry-title">Thuyết minh &amp; Kế hoạch</div></a></div></div>'
+            '</div>'
+        )
+        emb_items = sync_mod._parse_embedded_folder_view_items(emb_html)
+        self.assertEqual(len(emb_items), 1)
+        self.assertEqual(emb_items[0]["id"], "EXTRA_DOC_123456789")
+        self.assertEqual(emb_items[0]["name"], "Thuyết minh & Kế hoạch")
+        self.assertEqual(emb_items[0]["mimeType"], "application/vnd.google-apps.document")
+        self.assertEqual(emb_items[0]["resourceKey"], "0-abcXYZ")
+
+        # Virus-scan confirmation form URL extraction for large files
+        warn_html = (
+            '<form id="download-form" action="https://drive.usercontent.google.com/download" method="get">'
+            '<input type="hidden" name="id" value="BIG_FILE_123456789">'
+            '<input type="hidden" name="export" value="download">'
+            '<input type="hidden" name="confirm" value="t">'
+            '<input type="hidden" name="uuid" value="u-999">'
+            '</form>'
+        )
+        confirm_url = sync_mod._extract_download_confirm_url(
+            warn_html, "https://drive.usercontent.google.com/download?id=BIG_FILE_123456789"
+        )
+        self.assertIsNotNone(confirm_url)
+        self.assertIn("uuid=u-999", confirm_url)
+        self.assertIn("confirm=t", confirm_url)
+
+    # ------------------------------------------------------------
+    # 15. Public shared folder inspect + recursive sync works with ZERO OAuth tokens
+    # ------------------------------------------------------------
+    def test_15_public_shared_folder_inspect_and_sync_without_oauth(self) -> None:
+        from unittest import mock
+
+        root_id = "1__7O4cT_BvGbPcr8VdrLjEylv-WiPgp2"
+        sub_id = "1YJqKifP4DZwoopqQrPEzalg5-hnByAAx"
+        pdf_id = "1grugf_idbf-HImi-az3idZj9WT6OLA3Y"
+        gdoc_id = "1docIDExample1234567890abcdef"
+
+        def make_folder_html(title: str, raw_items: list) -> str:
+            js_str = json.dumps([raw_items, None], ensure_ascii=False).replace('"', r"\x22")
+            return f"<html><head><title>{title} - Google Drive</title></head><body><script>window['_DRIVE_ivd'] = '{js_str}';</script></body></html>"
+
+        root_html = make_folder_html(
+            "Đề tài cơ sở 2026 - BM LLCT",
+            [[sub_id, [root_id], "Bản sắc nghề nghiệp - Hường ", "application/vnd.google-apps.folder", None, None, None, None, None, 1796007843004]],
+        )
+        sub_html = make_folder_html(
+            "Bản sắc nghề nghiệp - Hường",
+            [
+                [pdf_id, [sub_id], "BienBan.pdf", "application/pdf", None, None, None, None, None, 1796008029000, None, None, None, 12],
+                [gdoc_id, [sub_id], "DeCuong", "application/vnd.google-apps.document", None, None, None, None, None, 1796008030000],
+            ],
+        )
+
+        def fake_public_get(url: str, timeout: float = 20.0):
+            if root_id in url:
+                return 200, url, root_html
+            if sub_id in url:
+                return 200, url, sub_html
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        dl_calls = []
+
+        def fake_public_dl(item_id: str, dst_file: str, mtime: float, mime_type: str = "", item_rk=None) -> bool:
+            dl_calls.append((item_id, os.path.basename(dst_file), mime_type))
+            os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+            data = b"%PDF-1.7-abc" if item_id == pdf_id else b"PK-fake-docx"
+            with open(dst_file, "wb") as f:
+                f.write(data)
+            os.utime(dst_file, (mtime, mtime))
+            return True
+
+        target_local = self.root / "public_dl_target"
+        with mock.patch.object(sync_mod, "get_valid_oauth_token", return_value=None), \
+             mock.patch.object(sync_mod, "_public_web_get", side_effect=fake_public_get), \
+             mock.patch.object(sync_mod, "_download_public_stream", side_effect=fake_public_dl), \
+             mock.patch.object(sync_mod, "set_finder_badge", return_value=None):
+
+            info = sync_mod.inspect_remote_shared_folder(f"https://drive.google.com/drive/folders/{root_id}")
+            self.assertTrue(info["ok"])
+            self.assertFalse(info["isBroken"])
+            self.assertEqual(info["accessMode"], "public_web")
+            self.assertEqual(info["folderName"], "Đề tài cơ sở 2026 - BM LLCT")
+
+            rep1 = sync_mod.sync_remote_shared_folder(
+                f"https://drive.google.com/drive/folders/{root_id}",
+                str(target_local),
+                str(target_local),
+                force_full=True,
+            )
+            self.assertTrue(rep1["ok"])
+            self.assertFalse(rep1["isBrokenLink"])
+            self.assertEqual(rep1["copiedToLocal"], 2)
+            self.assertEqual(rep1["totalFiles"], 2)
+            self.assertTrue((target_local / "Bản sắc nghề nghiệp - Hường" / "BienBan.pdf").exists())
+            self.assertTrue((target_local / "Bản sắc nghề nghiệp - Hường" / "DeCuong.docx").exists())
+
+            # Re-sync should be idempotent (0 new downloads)
+            dl_calls.clear()
+            rep2 = sync_mod.sync_remote_shared_folder(
+                f"https://drive.google.com/drive/folders/{root_id}",
+                str(target_local),
+                str(target_local),
+                force_full=True,
+            )
+            self.assertTrue(rep2["ok"])
+            self.assertEqual(rep2["copiedToLocal"], 0)
+            self.assertEqual(len(dl_calls), 0)
+
+    # ------------------------------------------------------------
+    # 16. Locked / login-redirected public link sets isBroken=True & preserves downloaded files
+    # ------------------------------------------------------------
+    def test_16_locked_public_link_detected_as_broken_and_preserves_files(self) -> None:
+        from unittest import mock
+
+        locked_id = "1LockedFolderID1234567890abcd"
+        target_local = self.root / "locked_target"
+        self._write_file(target_local, "already_saved.pdf", "keep me safe", mtime=1700012000.0)
+
+        def fake_login_redirect(url: str, timeout: float = 20.0):
+            return 200, "https://accounts.google.com/ServiceLogin?continue=" + url, "<html><title>Google Drive: Sign-in</title></html>"
+
+        with mock.patch.object(sync_mod, "get_valid_oauth_token", return_value=None), \
+             mock.patch.object(sync_mod, "_public_web_get", side_effect=fake_login_redirect), \
+             mock.patch.object(sync_mod, "set_finder_badge", return_value=None):
+
+            info = sync_mod.inspect_remote_shared_folder(f"https://drive.google.com/drive/folders/{locked_id}")
+            self.assertFalse(info["ok"])
+            self.assertTrue(info["isBroken"])
+
+            rep = sync_mod.sync_remote_shared_folder(
+                f"https://drive.google.com/drive/folders/{locked_id}",
+                str(target_local),
+                str(target_local),
+                force_full=True,
+            )
+            self.assertFalse(rep["ok"])
+            self.assertTrue(rep["isBrokenLink"])
+            self.assertEqual(rep["status"], "broken_link")
+            self.assertEqual(rep["totalFiles"], 1)
+            self.assertEqual((target_local / "already_saved.pdf").read_text(encoding="utf-8"), "keep me safe")
+
+    # ------------------------------------------------------------
+    # 17. write_json_atomic survives immediate unlink after os.replace (IPC race)
+    # ------------------------------------------------------------
+    def test_17_write_json_atomic_survives_concurrent_unlink(self) -> None:
+        from unittest import mock
+
+        target = self.cfg_dir / "results" / "RACE-TEST.json"
+        orig_replace = os.replace
+
+        def replace_then_unlink(src, dst):
+            orig_replace(src, dst)
+            os.unlink(dst)
+
+        with mock.patch("os.replace", side_effect=replace_then_unlink):
+            sync_mod.write_json_atomic(target, {"ok": True}, indent=None, mode=0o600)
+        self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

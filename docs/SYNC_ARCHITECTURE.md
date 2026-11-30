@@ -1,6 +1,8 @@
-# DriveBar Sync & Binary Index Architecture (`v2.0.1`)
+# DriveBar Sync & Binary Index Architecture (`v2.0.2`)
 
 This document describes the architecture, data-safety invariants, security hardening, and performance design of DriveBar's **Local Folder ↔ Google Drive Sync Engine** (`Resources/gdrive_folder_sync.py` + `Resources/drivebar_keychain_helper.swift` + `LocalFolderDriveSyncService.swift`) and **Packed Binary Index Engine** (`GoogleDriveIndexService.swift`).
+
+> **v2.0.2 Update:** Shared Google Drive link inspection and incremental pull (`remote_shared_link`) now support **dual-mode access** — using OAuth Drive API v3 when configured and automatically falling back to unauthenticated Public Web mode (`_DRIVE_ivd` + `embeddedfolderview` pagination + `drive.usercontent.google.com` virus-scan confirmation + public Google Docs/Sheets/Slides export) for any public link, with zero external Python dependencies.
 
 ---
 

@@ -167,7 +167,11 @@ final class FolderSyncDialogController: NSObject, ObservableObject, NSWindowDele
             } else {
                 self.sharedLocalTargetPath = parent
             }
-            self.sharedDriveMirrorPath = LocalFolderDriveSyncService.shared.suggestedDriveTargetPath(for: self.sharedLocalTargetPath)
+            if self.sharedLocalTargetPath.contains("/Library/CloudStorage/GoogleDrive-") {
+                self.sharedDriveMirrorPath = self.sharedLocalTargetPath
+            } else {
+                self.sharedDriveMirrorPath = LocalFolderDriveSyncService.shared.suggestedDriveTargetPath(for: self.sharedLocalTargetPath)
+            }
         } else {
             if let sugLocal = sharedInspectResult?.suggestedLocalPath, !sugLocal.isEmpty {
                 self.sharedLocalTargetPath = sugLocal
@@ -175,7 +179,9 @@ final class FolderSyncDialogController: NSObject, ObservableObject, NSWindowDele
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
                 self.sharedLocalTargetPath = "\(home)/Documents/antigravity/00. Shared_GDrive/\(fallbackName)"
             }
-            if let sugDrive = sharedInspectResult?.suggestedDrivePath, !sugDrive.isEmpty {
+            if self.sharedLocalTargetPath.contains("/Library/CloudStorage/GoogleDrive-") {
+                self.sharedDriveMirrorPath = self.sharedLocalTargetPath
+            } else if let sugDrive = sharedInspectResult?.suggestedDrivePath, !sugDrive.isEmpty {
                 self.sharedDriveMirrorPath = sugDrive
             } else {
                 self.sharedDriveMirrorPath = LocalFolderDriveSyncService.shared.suggestedDriveTargetPath(for: self.sharedLocalTargetPath)
@@ -193,6 +199,21 @@ final class FolderSyncDialogController: NSObject, ObservableObject, NSWindowDele
             self.sharedInspectResult = res
             if !keepExistingPaths {
                 self.recomputeSharedTargetPaths(folderNameHint: res.folderName)
+            } else if res.ok,
+                      let resolvedName = res.folderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !resolvedName.isEmpty,
+                      (self.sharedLocalTargetPath as NSString).lastPathComponent == "Shared_GDrive_Folder" {
+                let existingItems = (try? FileManager.default.contentsOfDirectory(atPath: self.sharedLocalTargetPath))?
+                    .filter { !$0.hasPrefix(".") } ?? []
+                if existingItems.isEmpty {
+                    let parentDir = (self.sharedLocalTargetPath as NSString).deletingLastPathComponent
+                    self.sharedLocalTargetPath = (parentDir as NSString).appendingPathComponent(resolvedName)
+                    if self.sharedLocalTargetPath.contains("/Library/CloudStorage/GoogleDrive-") {
+                        self.sharedDriveMirrorPath = self.sharedLocalTargetPath
+                    } else {
+                        self.sharedDriveMirrorPath = LocalFolderDriveSyncService.shared.suggestedDriveTargetPath(for: self.sharedLocalTargetPath)
+                    }
+                }
             }
         }
     }
@@ -769,6 +790,10 @@ private struct FolderSyncDialogView: View {
                         Text(ownerText)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
+                    } else if res.accessMode == "public_web" {
+                        Text(L("Link công khai • Tải trực tiếp không cần đăng nhập OAuth", "Public link • Direct download (no OAuth required)"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
@@ -779,7 +804,7 @@ private struct FolderSyncDialogView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(Color.green.opacity(0.35), lineWidth: 1)
             )
-        } else {
+        } else if res.isBroken == true {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.icloud.fill")
                     .font(.system(size: 20))
@@ -805,6 +830,32 @@ private struct FolderSyncDialogView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(Color.red.opacity(0.4), lineWidth: 1)
+            )
+        } else {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 19))
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("⚠️ Không thể kiểm tra link Google Drive", "⚠️ Unable to inspect Google Drive link"))
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.orange)
+                    Text(
+                        res.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                            ? (res.errorMessage ?? "")
+                            : L("Vui lòng kiểm tra lại đường dẫn hoặc kết nối mạng rồi bấm Kiểm tra.", "Please check the link or network connection and click Check again.")
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.4), lineWidth: 1)
             )
         }
     }
