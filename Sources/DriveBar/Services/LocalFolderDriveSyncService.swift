@@ -323,7 +323,7 @@ final class LocalFolderDriveSyncService: ObservableObject {
     @Published private(set) var isGlobalSyncing: Bool = false
     @Published private(set) var syncAgentRunning: Bool = false
     @Published private(set) var syncAgentPID: Int32? = nil
-    @Published private(set) var syncAgentVersion: String = "2.0.2"
+    @Published private(set) var syncAgentVersion: String = "2.0.3"
     @Published private(set) var syncAgentLastError: String? = nil
     @Published var defaultDriveSyncSubfolder: String {
         didSet {
@@ -334,7 +334,7 @@ final class LocalFolderDriveSyncService: ObservableObject {
     nonisolated private static let pairsStorageKey = "drivebar.localFolderSyncPairs.v1"
     nonisolated private static let defaultSubfolderKey = "drivebar.defaultDriveSyncSubfolder.v1"
     nonisolated private static let finderSyncTagVI = "Đồng bộ GDrive"
-    nonisolated private static let expectedHelperVersion = "2.0.2"
+    nonisolated private static let expectedHelperVersion = "2.0.3"
     nonisolated private static let launchAgentLabel = "com.hunglx.DriveBar.syncd"
 
     private struct MappedPairEntry: Sendable {
