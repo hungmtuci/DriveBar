@@ -3,6 +3,7 @@ import AppKit
 import Carbon
 import ApplicationServices
 import CoreGraphics
+import os
 
 final class WindowSwitcherStagePanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -202,11 +203,19 @@ final class WindowSwitcherController: NSObject, ObservableObject {
         }
     }
 
+    private static let logger = Logger(subsystem: "com.hunglx.DriveBar", category: "WindowSwitcher")
+
     private var stagePanel: WindowSwitcherStagePanel?
     private var permissionPollTimer: Timer?
+    private var accessibilityChangeObserver: NSObjectProtocol?
+    private var lastKnownAccessibilityTrusted: Bool = AXIsProcessTrusted()
     private var localKeyMonitor: Any?
     private var localFlagsMonitor: Any?
     private var globalClickMonitor: Any?
+
+    var isPermissionWatchdogActive: Bool {
+        permissionPollTimer != nil
+    }
 
     private var previousFrontApp: NSRunningApplication?
     private var activeHoldModifierMask: CGEventFlags = []
@@ -225,9 +234,42 @@ final class WindowSwitcherController: NSObject, ObservableObject {
     }
 
     func start() {
+        installAccessibilityChangeObserverIfNeeded()
         syncSharedTapConfiguration()
         refreshEventTapState()
-        startPermissionWatchdogIfNeeded()
+        assert(
+            !isEventTapActive || !isPermissionWatchdogActive,
+            "Permission watchdog timer must not remain running when CGEventTap is active"
+        )
+        Self.logger.info(
+            "WindowSwitcherController started: axTrusted=\(AXIsProcessTrusted(), privacy: .public), tapActive=\(self.isEventTapActive, privacy: .public), watchdogActive=\(self.isPermissionWatchdogActive, privacy: .public)"
+        )
+    }
+
+    private func installAccessibilityChangeObserverIfNeeded() {
+        guard accessibilityChangeObserver == nil else { return }
+        accessibilityChangeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.accessibility.api"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // macOS updates AXIsProcessTrusted() shortly after posting this notification.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                Task { @MainActor in
+                    self?.handleAccessibilityStateDidChange()
+                }
+            }
+        }
+    }
+
+    private func handleAccessibilityStateDidChange() {
+        let wasTrusted = lastKnownAccessibilityTrusted
+        let wasTapActive = isEventTapActive
+        refreshEventTapState()
+        let isNowTrusted = lastKnownAccessibilityTrusted
+        if (!wasTrusted && isNowTrusted) || (!wasTapActive && isEventTapActive) {
+            HotKeyService.shared.registerAll()
+        }
     }
 
     func syncSharedTapConfiguration() {
@@ -267,12 +309,18 @@ final class WindowSwitcherController: NSObject, ObservableObject {
         let settings = AppSettings.shared
         let wantsSwitcher = settings.enableWindowSwitcher || settings.enableSameAppSwitcher
         WindowSwitcherService.shared.refreshPermissionStates()
+        let axTrusted = AXIsProcessTrusted()
+        lastKnownAccessibilityTrusted = axTrusted
 
-        guard wantsSwitcher && AXIsProcessTrusted() else {
+        guard wantsSwitcher else {
             tearDownEventTap()
-            if wantsSwitcher {
-                startPermissionWatchdogIfNeeded()
-            }
+            stopPermissionWatchdog()
+            return
+        }
+
+        guard axTrusted else {
+            tearDownEventTap()
+            startPermissionWatchdogIfNeeded()
             return
         }
 
@@ -284,8 +332,14 @@ final class WindowSwitcherController: NSObject, ObservableObject {
             if !CGEvent.tapIsEnabled(tap: existingTap) {
                 CGEvent.tapEnable(tap: existingTap, enable: true)
             }
-            isEventTapActive = CGEvent.tapIsEnabled(tap: existingTap)
-            return
+            if CGEvent.tapIsEnabled(tap: existingTap) {
+                if !isEventTapActive {
+                    isEventTapActive = true
+                }
+                stopPermissionWatchdog()
+                return
+            }
+            tearDownEventTap()
         }
 
         let mask: CGEventMask =
@@ -304,6 +358,11 @@ final class WindowSwitcherController: NSObject, ObservableObject {
                 controller.tapStateLock.unlock()
                 if let tap {
                     CGEvent.tapEnable(tap: tap, enable: true)
+                    if !CGEvent.tapIsEnabled(tap: tap) {
+                        DispatchQueue.main.async {
+                            WindowSwitcherController.shared.handleAccessibilityStateDidChange()
+                        }
+                    }
                 }
                 return Unmanaged.passUnretained(event)
             }
@@ -321,7 +380,9 @@ final class WindowSwitcherController: NSObject, ObservableObject {
             callback: callback,
             userInfo: selfPtr
         ) else {
-            self.isEventTapActive = false
+            if isEventTapActive {
+                isEventTapActive = false
+            }
             startPermissionWatchdogIfNeeded()
             return
         }
@@ -367,9 +428,15 @@ final class WindowSwitcherController: NSObject, ObservableObject {
         thread.start()
         _ = readySemaphore.wait(timeout: .now() + 0.5)
 
-        self.isEventTapActive = CGEvent.tapIsEnabled(tap: createdTap)
-        permissionPollTimer?.invalidate()
-        permissionPollTimer = nil
+        let tapEnabled = CGEvent.tapIsEnabled(tap: createdTap)
+        if self.isEventTapActive != tapEnabled {
+            self.isEventTapActive = tapEnabled
+        }
+        if tapEnabled {
+            stopPermissionWatchdog()
+        } else {
+            startPermissionWatchdogIfNeeded()
+        }
     }
 
     private func tearDownEventTap() {
@@ -388,21 +455,50 @@ final class WindowSwitcherController: NSObject, ObservableObject {
             CFRunLoopStop(rl)
         }
         tapThread = nil
-        isEventTapActive = false
+        if isEventTapActive {
+            isEventTapActive = false
+        }
+    }
+
+    private func stopPermissionWatchdog() {
+        guard let timer = permissionPollTimer else { return }
+        timer.invalidate()
+        permissionPollTimer = nil
+        Self.logger.info("Permission watchdog stopped")
     }
 
     private func startPermissionWatchdogIfNeeded() {
+        let settings = AppSettings.shared
+        guard settings.enableWindowSwitcher || settings.enableSameAppSwitcher else {
+            stopPermissionWatchdog()
+            return
+        }
         guard permissionPollTimer == nil else { return }
-        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                let settings = AppSettings.shared
+                guard settings.enableWindowSwitcher || settings.enableSameAppSwitcher else {
+                    self.stopPermissionWatchdog()
+                    return
+                }
+                let wasTrusted = self.lastKnownAccessibilityTrusted
+                let wasTapActive = self.isEventTapActive
                 WindowSwitcherService.shared.refreshPermissionStates()
-                if AXIsProcessTrusted() {
+                let isNowTrusted = AXIsProcessTrusted()
+                if isNowTrusted {
                     self.refreshEventTapState()
-                    HotKeyService.shared.registerAll()
+                    if (!wasTrusted && isNowTrusted) || (!wasTapActive && self.isEventTapActive) {
+                        HotKeyService.shared.registerAll()
+                    }
+                } else {
+                    self.lastKnownAccessibilityTrusted = false
                 }
             }
         }
+        timer.tolerance = 0.25
+        permissionPollTimer = timer
+        Self.logger.info("Permission watchdog started (axTrusted=\(AXIsProcessTrusted(), privacy: .public), tapActive=\(self.isEventTapActive, privacy: .public))")
     }
 
     // MARK: - Sub-Millisecond Off-Main CGEventTap Handler (Zero Main-Thread Blocking!)

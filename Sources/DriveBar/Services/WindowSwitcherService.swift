@@ -192,8 +192,14 @@ final class WindowSwitcherService: ObservableObject {
     }
 
     func refreshPermissionStates() {
-        hasAccessibilityPermission = AXIsProcessTrusted()
-        hasScreenRecordingPermission = CGPreflightScreenCaptureAccess()
+        let axTrusted = AXIsProcessTrusted()
+        if hasAccessibilityPermission != axTrusted {
+            hasAccessibilityPermission = axTrusted
+        }
+        let screenGranted = CGPreflightScreenCaptureAccess()
+        if hasScreenRecordingPermission != screenGranted {
+            hasScreenRecordingPermission = screenGranted
+        }
     }
 
     func promptAccessibilityPermission() {
