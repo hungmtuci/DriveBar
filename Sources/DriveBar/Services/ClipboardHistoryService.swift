@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import Carbon
 import CryptoKit
+import os
 
 enum ClipboardEntryKind: String, Codable, Sendable {
     case text
@@ -28,11 +29,24 @@ final class ClipboardHistoryService: ObservableObject {
 
     @Published private(set) var entries: [ClipboardHistoryEntry] = []
 
+    private static let logger = Logger(subsystem: "com.hunglx.DriveBar", category: "ClipboardHistory")
+
     var isTemporarilySuspended: Bool = false
     private var pollTimer: Timer?
     private var lastObservedChangeCount: Int = NSPasteboard.general.changeCount
     private var ignoredChangeCount: Int = -1
     private let maxEntries: Int = 80
+    private var isDisplayAsleep: Bool = false
+    private var isSystemAsleep: Bool = false
+    private var isSessionInactive: Bool = false
+    private var isScreenLocked: Bool = false
+    private var isLifecycleObserving: Bool = false
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+
+    private var isPausedBySystemState: Bool {
+        isDisplayAsleep || isSystemAsleep || isSessionInactive || isScreenLocked
+    }
 
     private let homePath = FileManager.default.homeDirectoryForCurrentUser.path
     private var historyFilePath: String { "\(homePath)/.config/alfred-scripts/clipboard_history.json" }
@@ -54,19 +68,142 @@ final class ClipboardHistoryService: ObservableObject {
     }
 
     func start() {
+        installLifecycleObserversIfNeeded()
         updatePollingState()
     }
 
     func updatePollingState() {
+        updatePollingState(resetChangeCount: true, pollImmediately: false)
+    }
+
+    private func installLifecycleObserversIfNeeded() {
+        guard !isLifecycleObserving else { return }
+        isLifecycleObserving = true
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let pauseDisplay = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isDisplayAsleep = true
+                self.updatePollingState(resetChangeCount: false, pollImmediately: false)
+            }
+        }
+        let wakeDisplay = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isDisplayAsleep = false
+                self.updatePollingState(resetChangeCount: false, pollImmediately: true)
+            }
+        }
+        let willSleep = wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSystemAsleep = true
+                self.updatePollingState(resetChangeCount: false, pollImmediately: false)
+            }
+        }
+        let didWake = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSystemAsleep = false
+                self.isDisplayAsleep = false
+                self.updatePollingState(resetChangeCount: false, pollImmediately: true)
+            }
+        }
+        let resignSession = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSessionInactive = true
+                self.updatePollingState(resetChangeCount: false, pollImmediately: false)
+            }
+        }
+        let becomeActiveSession = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isSessionInactive = false
+                self.updatePollingState(resetChangeCount: false, pollImmediately: true)
+            }
+        }
+        workspaceObservers = [
+            pauseDisplay,
+            wakeDisplay,
+            willSleep,
+            didWake,
+            resignSession,
+            becomeActiveSession
+        ]
+
+        let distCenter = DistributedNotificationCenter.default()
+        let locked = distCenter.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isScreenLocked = true
+                self.updatePollingState(resetChangeCount: false, pollImmediately: false)
+            }
+        }
+        let unlocked = distCenter.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isScreenLocked = false
+                self.updatePollingState(resetChangeCount: false, pollImmediately: true)
+            }
+        }
+        distributedObservers = [locked, unlocked]
+    }
+
+    private func updatePollingState(resetChangeCount: Bool, pollImmediately: Bool) {
         pollTimer?.invalidate()
         pollTimer = nil
         guard AppSettings.shared.enableClipboardHistory else { return }
+        if isPausedBySystemState {
+            Self.logger.info("Clipboard polling paused (displayAsleep=\(self.isDisplayAsleep, privacy: .public), systemAsleep=\(self.isSystemAsleep, privacy: .public), sessionInactive=\(self.isSessionInactive, privacy: .public), screenLocked=\(self.isScreenLocked, privacy: .public))")
+            return
+        }
 
-        lastObservedChangeCount = NSPasteboard.general.changeCount
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { [weak self] _ in
+        if resetChangeCount {
+            lastObservedChangeCount = NSPasteboard.general.changeCount
+        }
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.pollPasteboardIfNeeded()
             }
+        }
+        timer.tolerance = 0.2
+        pollTimer = timer
+        if pollImmediately {
+            pollPasteboardIfNeeded()
         }
     }
 
