@@ -192,11 +192,12 @@ final class SelectionCaptureService {
         let sysWide = AXUIElementCreateSystemWide()
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef else {
+              let focused = focusedRef,
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else {
             return nil
         }
         var selectedTextRef: CFTypeRef?
-        let elem = focused as! AXUIElement
+        let elem = unsafeBitCast(focused, to: AXUIElement.self)
         if AXUIElementCopyAttributeValue(elem, kAXSelectedTextAttribute as CFString, &selectedTextRef) == .success,
            let str = selectedTextRef as? String {
             return str

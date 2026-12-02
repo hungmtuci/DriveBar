@@ -1445,8 +1445,7 @@ final class WindowSwitcherService: ObservableObject {
             }
             var closeBtnRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(axWin, kAXCloseButtonAttribute as CFString, &closeBtnRef) == .success,
-               let closeBtn = closeBtnRef {
-                let closeElem = closeBtn as! AXUIElement
+               let closeElem = Self.asAXUIElement(closeBtnRef) {
                 AXUIElementSetMessagingTimeout(closeElem, 0.85)
                 if Self.axBool(closeElem, kAXEnabledAttribute) != false,
                    AXUIElementPerformAction(closeElem, kAXPressAction as CFString) == .success {
@@ -1607,8 +1606,7 @@ final class WindowSwitcherService: ObservableObject {
                 if let axWin = resolveLiveAXWindow(for: fw, timeout: 0.65) {
                     var closeBtnRef: CFTypeRef?
                     if AXUIElementCopyAttributeValue(axWin, kAXCloseButtonAttribute as CFString, &closeBtnRef) == .success,
-                       let closeBtn = closeBtnRef {
-                        let closeElem = closeBtn as! AXUIElement
+                       let closeElem = Self.asAXUIElement(closeBtnRef) {
                         AXUIElementSetMessagingTimeout(closeElem, 0.65)
                         _ = AXUIElementPerformAction(closeElem, kAXPressAction as CFString)
                     }
@@ -1789,10 +1787,10 @@ final class WindowSwitcherService: ObservableObject {
         AXUIElementSetMessagingTimeout(axApp, 0.25)
         var menuBarRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
-              let menuBar = menuBarRef else { return false }
+              let menuBar = asAXUIElement(menuBarRef) else { return false }
 
         var barItemsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(menuBar as! AXUIElement, kAXChildrenAttribute as CFString, &barItemsRef) == .success,
+        guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &barItemsRef) == .success,
               let barItems = barItemsRef as? [AXUIElement] else { return false }
 
         for barItem in barItems.prefix(8) {
@@ -2043,6 +2041,16 @@ final class WindowSwitcherService: ObservableObject {
         return true
     }
 
+    private static func asAXUIElement(_ ref: CFTypeRef?) -> AXUIElement? {
+        guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(ref, to: AXUIElement.self)
+    }
+
+    private static func asAXValue(_ ref: CFTypeRef?) -> AXValue? {
+        guard let ref, CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        return unsafeBitCast(ref, to: AXValue.self)
+    }
+
     private static func axHasElement(_ elem: AXUIElement, _ attr: String) -> Bool {
         var ref: CFTypeRef?
         return AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success && ref != nil
@@ -2065,12 +2073,12 @@ final class WindowSwitcherService: ObservableObject {
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
               AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posVal = posRef,
-              let sizeVal = sizeRef else { return nil }
+              let posVal = asAXValue(posRef),
+              let sizeVal = asAXValue(sizeRef) else { return nil }
         var pt = CGPoint.zero
         var sz = CGSize.zero
-        AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
-        AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz)
+        guard AXValueGetValue(posVal, .cgPoint, &pt),
+              AXValueGetValue(sizeVal, .cgSize, &sz) else { return nil }
         return CGRect(origin: pt, size: sz)
     }
 
@@ -2148,10 +2156,10 @@ final class WindowSwitcherService: ObservableObject {
         AXUIElementSetMessagingTimeout(axApp, 0.08)
         var menuBarRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
-              let menuBar = menuBarRef else { return false }
+              let menuBar = asAXUIElement(menuBarRef) else { return false }
 
         var barItemsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(menuBar as! AXUIElement, kAXChildrenAttribute as CFString, &barItemsRef) == .success,
+        guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &barItemsRef) == .success,
               let barItems = barItemsRef as? [AXUIElement] else { return false }
 
         let windowMenuTitles = Set(["window", "cửa sổ", "fenêtre", "fenster", "ventana"])
