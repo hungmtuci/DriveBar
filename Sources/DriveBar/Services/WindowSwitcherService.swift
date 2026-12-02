@@ -31,10 +31,10 @@ enum WindowSnapPlacement: String, Sendable {
 private func _CGSMainConnectionID() -> UInt32
 
 @_silgen_name("CGSCopyManagedDisplaySpaces")
-private func _CGSCopyManagedDisplaySpaces(_ cid: UInt32) -> CFArray?
+private func _CGSCopyManagedDisplaySpaces(_ cid: UInt32) -> Unmanaged<CFArray>?
 
 @_silgen_name("CGSCopySpacesForWindows")
-private func _CGSCopySpacesForWindows(_ cid: UInt32, _ mask: Int32, _ windowIDs: CFArray) -> CFArray?
+private func _CGSCopySpacesForWindows(_ cid: UInt32, _ mask: Int32, _ windowIDs: CFArray) -> Unmanaged<CFArray>?
 
 @_silgen_name("CGDisplayCreateUUIDFromDisplayID")
 private func _CGDisplayCreateUUIDFromDisplayID(_ displayID: UInt32) -> Unmanaged<CFUUID>?
@@ -86,7 +86,10 @@ final class WindowSwitcherService: ObservableObject {
 
     private var isSuppressingFilterDidSet: Bool = false
 
+    private static let maxCachedThumbnails = 40
+
     private var allSessionItems: [SwitchableWindowItem] = []
+    private var thumbnailLRUOrder: [CGWindowID] = []
     private var mruPIDs: [pid_t] = []
     private var mruWindowKeys: [String] = []
     private var scWindowsByID: [CGWindowID: SCWindow] = [:]
@@ -411,7 +414,7 @@ final class WindowSwitcherService: ObservableObject {
 
             let cgTitle = dict[kCGWindowName as String] as? String
             let spaceIDs: [UInt64]
-            if cid != 0, let rawSpaces = _CGSCopySpacesForWindows(cid, 0x7, [NSNumber(value: wid)] as CFArray) as? [NSNumber] {
+            if cid != 0, let rawSpaces = _CGSCopySpacesForWindows(cid, 0x7, [NSNumber(value: wid)] as CFArray)?.takeRetainedValue() as? [NSNumber] {
                 spaceIDs = rawSpaces.map(\.uint64Value)
             } else {
                 spaceIDs = []
@@ -932,18 +935,89 @@ final class WindowSwitcherService: ObservableObject {
 
     // MARK: - Live ScreenCaptureKit Thumbnails & Debounced High-Res Zoom Preview
 
+    func handleSwitcherDidHide() {
+        thumbnailCaptureTask?.cancel()
+        thumbnailCaptureTask = nil
+        zoomCaptureTask?.cancel()
+        zoomCaptureTask = nil
+        if zoomedPreviewImage != nil {
+            zoomedPreviewImage = nil
+        }
+        if zoomedPreviewWindowID != nil {
+            zoomedPreviewWindowID = nil
+        }
+        if !thumbnails.isEmpty {
+            thumbnails = [:]
+        }
+        thumbnailLRUOrder.removeAll(keepingCapacity: false)
+        scWindowsByID.removeAll(keepingCapacity: false)
+        if scWindowTitlesByID.count > 64 {
+            let liveIDs = Set(allSessionItems.compactMap(\.windowID))
+            scWindowTitlesByID = scWindowTitlesByID.filter { liveIDs.contains($0.key) }
+        }
+        allSessionItems.removeAll(keepingCapacity: false)
+        if !items.isEmpty {
+            items = []
+        }
+    }
+
+    func hasDuplicateWindowTitle(for item: SwitchableWindowItem) -> Bool {
+        guard !item.windowTitle.isEmpty else { return false }
+        return allSessionItems.filter {
+            $0.pid == item.pid && $0.windowTitle == item.windowTitle
+        }.count > 1
+    }
+
+    private func touchThumbnailLRU(_ wid: CGWindowID) {
+        if let idx = thumbnailLRUOrder.firstIndex(of: wid) {
+            thumbnailLRUOrder.remove(at: idx)
+            thumbnailLRUOrder.append(wid)
+        }
+    }
+
+    private func pruneThumbnails(keeping validIDs: Set<CGWindowID>) {
+        guard !thumbnails.isEmpty else { return }
+        let filtered = thumbnails.filter { validIDs.contains($0.key) }
+        if filtered.count != thumbnails.count {
+            thumbnailLRUOrder.removeAll { !validIDs.contains($0) }
+            thumbnails = filtered
+        }
+    }
+
+    private func mergeThumbnailsBatch(_ batch: [CGWindowID: NSImage]) {
+        guard !batch.isEmpty, WindowSwitcherController.shared.isVisible else { return }
+        var updated = thumbnails
+        for (wid, img) in batch {
+            updated[wid] = img
+            if let idx = thumbnailLRUOrder.firstIndex(of: wid) {
+                thumbnailLRUOrder.remove(at: idx)
+            }
+            thumbnailLRUOrder.append(wid)
+        }
+        while thumbnailLRUOrder.count > Self.maxCachedThumbnails {
+            let oldest = thumbnailLRUOrder.removeFirst()
+            updated.removeValue(forKey: oldest)
+        }
+        if updated.count > Self.maxCachedThumbnails {
+            let keep = Set(thumbnailLRUOrder.suffix(Self.maxCachedThumbnails))
+            updated = updated.filter { keep.contains($0.key) }
+        }
+        thumbnails = updated
+    }
+
     private func startAsyncScreenCaptureRefresh() {
         thumbnailCaptureTask?.cancel()
         guard CGPreflightScreenCaptureAccess() else { return }
 
         let targetItems = self.allSessionItems
+        pruneThumbnails(keeping: Set(targetItems.compactMap(\.windowID)))
         guard !targetItems.isEmpty else { return }
 
         thumbnailCaptureTask = Task { @MainActor in
             guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else {
                 return
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, WindowSwitcherController.shared.isVisible else { return }
 
             var winMap: [CGWindowID: SCWindow] = [:]
             var titleUpdated = false
@@ -1025,15 +1099,17 @@ final class WindowSwitcherService: ObservableObject {
             // Capture High-Res Zoom Preview for currently selected item FIRST
             requestHighResZoomPreviewForSelection(debounced: false)
 
-            // Capture strip thumbnails in batches, pruning any 100% transparent empty ghost windows
-            let activeSnapshot = self.allSessionItems
+            // Capture strip thumbnails in batches (bounded by maxCachedThumbnails),
+            // pruning any 100% transparent empty ghost windows
+            let activeSnapshot = Array(self.allSessionItems.prefix(Self.maxCachedThumbnails))
             var pendingBatch: [CGWindowID: NSImage] = [:]
             var transparentGhostWIDs = Set<CGWindowID>()
 
             for item in activeSnapshot {
-                if Task.isCancelled { break }
+                if Task.isCancelled || !WindowSwitcherController.shared.isVisible { break }
                 guard let wid = item.windowID, let scWin = winMap[wid] else { continue }
                 if let cgImg = await Self.captureSCWindowImage(scWin: scWin, maxDimension: 520) {
+                    if Task.isCancelled || !WindowSwitcherController.shared.isVisible { break }
                     let shouldVerifyOpacity = !item.isMinimized && !item.isAppHidden && !item.isWindowlessApp && (
                         item.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                         Self.isSafariBundleIdentifier(item.bundleIdentifier)
@@ -1050,17 +1126,13 @@ final class WindowSwitcherService: ObservableObject {
                         self.zoomedPreviewWindowID = wid
                     }
                     if pendingBatch.count >= 4 {
-                        for (k, v) in pendingBatch {
-                            self.thumbnails[k] = v
-                        }
+                        self.mergeThumbnailsBatch(pendingBatch)
                         pendingBatch.removeAll(keepingCapacity: true)
                     }
                 }
             }
-            if !pendingBatch.isEmpty && !Task.isCancelled {
-                for (k, v) in pendingBatch {
-                    self.thumbnails[k] = v
-                }
+            if !pendingBatch.isEmpty && !Task.isCancelled && WindowSwitcherController.shared.isVisible {
+                self.mergeThumbnailsBatch(pendingBatch)
             }
             if !transparentGhostWIDs.isEmpty && !Task.isCancelled {
                 let prevCount = self.allSessionItems.count
@@ -1086,7 +1158,12 @@ final class WindowSwitcherService: ObservableObject {
 
         // Instant 0ms preview from strip thumbnail cache while stepping rapidly
         if zoomedPreviewWindowID != wid {
-            zoomedPreviewImage = thumbnails[wid]
+            if let cached = thumbnails[wid] {
+                touchThumbnailLRU(wid)
+                zoomedPreviewImage = cached
+            } else {
+                zoomedPreviewImage = nil
+            }
             zoomedPreviewWindowID = wid
         }
 
@@ -1095,17 +1172,17 @@ final class WindowSwitcherService: ObservableObject {
         zoomCaptureTask = Task { @MainActor in
             if debounced {
                 try? await Task.sleep(nanoseconds: 65_000_000)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, WindowSwitcherController.shared.isVisible else { return }
             }
             if let cgImg = await Self.captureSCWindowImage(scWin: scWin, maxDimension: 1440) {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, WindowSwitcherController.shared.isVisible else { return }
                 let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
                 if self.selectedItem?.windowID == wid {
                     self.zoomedPreviewImage = nsImg
                     self.zoomedPreviewWindowID = wid
                 }
                 if self.thumbnails[wid] == nil {
-                    self.thumbnails[wid] = nsImg
+                    self.mergeThumbnailsBatch([wid: nsImg])
                 }
             }
         }
@@ -1133,7 +1210,7 @@ final class WindowSwitcherService: ObservableObject {
 
     // MARK: - Jump to Window (Same App Multi-Window, Minimized, Hidden, Other Monitor, Other Space)
 
-    func activateWindow(_ item: SwitchableWindowItem) {
+    func activateWindow(_ item: SwitchableWindowItem, hasDuplicateTitle: Bool? = nil) {
         recordMRUPID(item.pid)
         recordMRUWindowKey(item.id)
 
@@ -1186,10 +1263,10 @@ final class WindowSwitcherService: ObservableObject {
 
         // 2. Fallback to app's Window menu if title is unique across this app's windows
         if AXIsProcessTrusted() && !item.windowTitle.isEmpty {
-            let duplicateTitleCount = allSessionItems.filter {
+            let isDuplicate = hasDuplicateTitle ?? (allSessionItems.filter {
                 $0.pid == item.pid && $0.windowTitle == item.windowTitle
-            }.count
-            if duplicateTitleCount <= 1 && Self.selectWindowFromAppWindowMenu(pid: item.pid, targetTitle: item.windowTitle) {
+            }.count > 1)
+            if !isDuplicate && Self.selectWindowFromAppWindowMenu(pid: item.pid, targetTitle: item.windowTitle) {
                 runningApp.activate()
                 return
             }
@@ -1212,8 +1289,8 @@ final class WindowSwitcherService: ObservableObject {
         }
     }
 
-    func snapAndActivateWindow(_ item: SwitchableWindowItem, placement: WindowSnapPlacement) {
-        activateWindow(item)
+    func snapAndActivateWindow(_ item: SwitchableWindowItem, placement: WindowSnapPlacement, hasDuplicateTitle: Bool? = nil) {
+        activateWindow(item, hasDuplicateTitle: hasDuplicateTitle)
         guard AXIsProcessTrusted(), !item.isWindowlessApp, !item.isFullscreen else { return }
 
         let screens = NSScreen.screens
@@ -1289,6 +1366,7 @@ final class WindowSwitcherService: ObservableObject {
         let before = allSessionItems.count
         allSessionItems.removeAll { $0.pid == pid }
         if allSessionItems.count != before {
+            pruneThumbnails(keeping: Set(allSessionItems.compactMap(\.windowID)))
             applySearchFilterFromSessionCache(resetSelectionToFirst: false)
             requestHighResZoomPreviewForSelection(debounced: false)
             if allSessionItems.isEmpty && filterQuery.isEmpty && sessionSameAppPID == nil {
@@ -1305,6 +1383,7 @@ final class WindowSwitcherService: ObservableObject {
         let before = allSessionItems.count
         allSessionItems.removeAll { $0.id == id }
         if allSessionItems.count != before {
+            pruneThumbnails(keeping: Set(allSessionItems.compactMap(\.windowID)))
             applySearchFilterFromSessionCache(resetSelectionToFirst: false)
             requestHighResZoomPreviewForSelection(debounced: false)
             if allSessionItems.isEmpty && filterQuery.isEmpty && sessionSameAppPID == nil {
@@ -1652,7 +1731,7 @@ final class WindowSwitcherService: ObservableObject {
             if layer == 0 && alpha > 0.05 {
                 let cid = _CGSMainConnectionID()
                 if cid != 0, !wasMinimized {
-                    let spaces = (_CGSCopySpacesForWindows(cid, 0x7, [NSNumber(value: wid)] as CFArray) as? [NSNumber]) ?? []
+                    let spaces = (_CGSCopySpacesForWindows(cid, 0x7, [NSNumber(value: wid)] as CFArray)?.takeRetainedValue() as? [NSNumber]) ?? []
                     if spaces.isEmpty {
                         return false
                     }
@@ -1788,7 +1867,7 @@ final class WindowSwitcherService: ObservableObject {
     private static func buildSpaceCatalog(displays: [DisplayInfo]) -> SpaceCatalog {
         let cid = _CGSMainConnectionID()
         guard cid != 0,
-              let managedDisplays = _CGSCopyManagedDisplaySpaces(cid) as? [[String: Any]],
+              let managedDisplays = _CGSCopyManagedDisplaySpaces(cid)?.takeRetainedValue() as? [[String: Any]],
               !managedDisplays.isEmpty else {
             var defaultsByDisplay: [CGDirectDisplayID: SpaceMetadata] = [:]
             for (i, d) in displays.enumerated() {

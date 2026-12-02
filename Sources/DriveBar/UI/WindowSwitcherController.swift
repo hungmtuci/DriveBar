@@ -1380,19 +1380,23 @@ final class WindowSwitcherController: NSObject, ObservableObject {
 
     func commitSelectionAndDismiss() {
         guard isVisible else { return }
-        let chosen = WindowSwitcherService.shared.selectedItem
+        let svc = WindowSwitcherService.shared
+        let chosen = svc.selectedItem
+        let hasDuplicateTitle = chosen.map { svc.hasDuplicateWindowTitle(for: $0) } ?? false
         dismissWithoutActivating(restorePreviousApp: false)
         if let chosen {
-            WindowSwitcherService.shared.activateWindow(chosen)
+            svc.activateWindow(chosen, hasDuplicateTitle: hasDuplicateTitle)
         }
     }
 
     func commitSnapSelectionAndDismiss(_ placement: WindowSnapPlacement) {
         guard isVisible else { return }
-        let chosen = WindowSwitcherService.shared.selectedItem
+        let svc = WindowSwitcherService.shared
+        let chosen = svc.selectedItem
+        let hasDuplicateTitle = chosen.map { svc.hasDuplicateWindowTitle(for: $0) } ?? false
         dismissWithoutActivating(restorePreviousApp: false)
         if let chosen {
-            WindowSwitcherService.shared.snapAndActivateWindow(chosen, placement: placement)
+            svc.snapAndActivateWindow(chosen, placement: placement, hasDuplicateTitle: hasDuplicateTitle)
         }
     }
 
@@ -1407,6 +1411,8 @@ final class WindowSwitcherController: NSObject, ObservableObject {
         screenshotGraceUntil = 0
         syncSharedTapConfiguration()
         removeAuxiliaryMonitors()
+        WindowSwitcherService.shared.handleSwitcherDidHide()
+        stagePanel?.contentView?.layoutSubtreeIfNeeded()
         stagePanel?.orderOut(nil)
 
         if restorePreviousApp,
