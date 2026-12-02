@@ -32,7 +32,7 @@ final class UpdateCheckerService: ObservableObject {
     @Published private(set) var state: UpdateState = .idle
 
     var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.3"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.4"
     }
 
     var availableVersion: String? {

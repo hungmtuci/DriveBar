@@ -105,7 +105,6 @@ struct WindowSwitcherOverlayView: View {
                                 )
                             }
                         )
-                        .transition(.opacity)
                     }
 
                     // 2. Lower Center: Search Filter + Grouped Horizontal Window Thumbnail Strip
@@ -639,7 +638,7 @@ private struct WindowThumbnailStripCard: View {
                     .onChange(of: service.selectedItem?.id) { _, selectedID in
                         guard let selectedID else { return }
                         if service.isKeyboardNavigating {
-                            withAnimation(.easeOut(duration: 0.12)) {
+                            withAnimation(.easeOut(duration: 0.06)) {
                                 proxy.scrollTo(selectedID, anchor: .center)
                             }
                         }

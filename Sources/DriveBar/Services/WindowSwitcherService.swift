@@ -3,7 +3,7 @@ import AppKit
 import Carbon
 import ApplicationServices
 import CoreGraphics
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -86,16 +86,23 @@ final class WindowSwitcherService: ObservableObject {
 
     private var isSuppressingFilterDidSet: Bool = false
 
-    private static let maxCachedThumbnails = 40
+    private nonisolated static let maxCachedThumbnails = 40
+    private nonisolated static let maxWarmThumbnailsOnHide = 24
+    private nonisolated static let stripThumbnailMaxDimension: CGFloat = 420
+    private nonisolated static let thumbnailFreshnessTTL: CFAbsoluteTime = 5.0
 
     private var allSessionItems: [SwitchableWindowItem] = []
     private var thumbnailLRUOrder: [CGWindowID] = []
+    private var thumbnailCapturedAt: [CGWindowID: CFAbsoluteTime] = [:]
     private var mruPIDs: [pid_t] = []
     private var mruWindowKeys: [String] = []
     private var scWindowsByID: [CGWindowID: SCWindow] = [:]
     private var scWindowTitlesByID: [CGWindowID: String] = [:]
+    private var appIconByPID: [pid_t: NSImage] = [:]
     private var thumbnailCaptureTask: Task<Void, Never>?
     private var zoomCaptureTask: Task<Void, Never>?
+    private var hidePruneTask: Task<Void, Never>?
+    private var zoomPreviewIsHighResForWindowID: CGWindowID?
 
     private struct DisplayInfo {
         let index: Int
@@ -161,8 +168,19 @@ final class WindowSwitcherService: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.mruPIDs.removeAll { $0 == pid }
+                self.appIconByPID.removeValue(forKey: pid)
                 if WindowSwitcherController.shared.isVisible {
                     self.purgeSessionItemsForPID(pid)
+                } else {
+                    let removedWIDs = Set(self.allSessionItems.filter { $0.pid == pid }.compactMap(\.windowID))
+                    if !removedWIDs.isEmpty {
+                        self.allSessionItems.removeAll { $0.pid == pid }
+                        let remainingLiveIDs = Set(self.allSessionItems.compactMap(\.windowID))
+                        self.pruneThumbnails(keeping: remainingLiveIDs)
+                        for wid in removedWIDs {
+                            self.scWindowsByID.removeValue(forKey: wid)
+                        }
+                    }
                 }
             }
         }
@@ -228,6 +246,8 @@ final class WindowSwitcherService: ObservableObject {
         selectPreviousWindow: Bool = true,
         moveBackward: Bool = false
     ) {
+        hidePruneTask?.cancel()
+        hidePruneTask = nil
         refreshPermissionStates()
         if let frontPID = frontmostPIDBeforePresentation {
             recordMRUPID(frontPID)
@@ -372,7 +392,9 @@ final class WindowSwitcherService: ObservableObject {
 
     func stepSelection(delta: Int) {
         guard !items.isEmpty else { return }
-        isKeyboardNavigating = true
+        if !isKeyboardNavigating {
+            isKeyboardNavigating = true
+        }
         let count = items.count
         selectedIndex = ((selectedIndex + delta) % count + count) % count
     }
@@ -450,6 +472,19 @@ final class WindowSwitcherService: ObservableObject {
 
         let axTrusted = AXIsProcessTrusted()
 
+        // Prefetch AX window snapshots concurrently across up to 4 apps using batched
+        // AXUIElementCopyMultipleAttributeValues (1 IPC per window instead of 9), bounded by an 85ms budget
+        // so one busy app can never stall switcher presentation.
+        let axQueryPIDs: [pid_t] = axTrusted
+            ? runningApps.compactMap { app in
+                let pid = app.processIdentifier
+                if pid == ownPID { return nil }
+                if app.isHidden && !settings.windowSwitcherShowHiddenApps && sameAppPID == nil { return nil }
+                return pid
+            }
+            : []
+        let axSnapshotsByPID = Self.prefetchAXAppSnapshots(pids: axQueryPIDs, maxWaitSeconds: 0.085)
+
         struct RankedCandidate {
             let item: SwitchableWindowItem
             let appGroupRank: Int
@@ -463,7 +498,18 @@ final class WindowSwitcherService: ObservableObject {
             let pid = app.processIdentifier
             let bundleID = app.bundleIdentifier ?? ""
             let appName = AppLocalization.localizedRunningAppName(app)
-            let appIcon = app.icon ?? NSWorkspace.shared.icon(for: .applicationBundle)
+            let appIcon: NSImage
+            if let cachedIcon = appIconByPID[pid] {
+                appIcon = cachedIcon
+            } else {
+                let resolved = app.icon ?? NSWorkspace.shared.icon(for: .applicationBundle)
+                if appIconByPID.count >= 64 {
+                    let activePIDs = Set(runningApps.map(\.processIdentifier))
+                    appIconByPID = appIconByPID.filter { activePIDs.contains($0.key) }
+                }
+                appIconByPID[pid] = resolved
+                appIcon = resolved
+            }
             let appHidden = app.isHidden
 
             if appHidden && !settings.windowSwitcherShowHiddenApps && sameAppPID == nil {
@@ -489,156 +535,137 @@ final class WindowSwitcherService: ObservableObject {
             var axRawCount = 0
             let isSafariFamily = Self.isSafariBundleIdentifier(bundleID)
 
-            // 2A. Rich Accessibility Window Discovery (exact window titles, minimized windows, individual AX handles)
-            if axTrusted && pid != ownPID {
-                let axApp = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(axApp, 0.05)
+            // 2A. Rich Accessibility Window Discovery (pre-fetched concurrently in batched multi-attribute IPC)
+            if axTrusted && pid != ownPID, let snapshot = axSnapshotsByPID[pid], snapshot.succeeded {
+                axQuerySucceeded = true
+                axRawCount = snapshot.rawCount
 
-                var winsRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
-                   let axWins = winsRef as? [AXUIElement] {
-                    axQuerySucceeded = true
-                    axRawCount = axWins.count
-
-                    for (axIdx, axWin) in axWins.enumerated() {
-                        // Record WID immediately BEFORE any filter `continue` so Step 2B can NEVER
-                        // resurrect an AX element that Accessibility explicitly classified as non-standard!
-                        var wid: CGWindowID = 0
-                        let hasWID = (_AXUIElementGetWindow(axWin, &wid) == .success && wid != 0)
-                        if hasWID {
-                            if handledWIDs.contains(wid) { continue }
-                            handledWIDs.insert(wid)
-                        }
-
-                        let role = Self.axString(axWin, kAXRoleAttribute) ?? ""
-                        let subrole = Self.axString(axWin, kAXSubroleAttribute) ?? ""
-                        guard role == "AXWindow" else { continue }
-                        guard subrole == "AXStandardWindow" || subrole == "AXDialog" else { continue }
-
-                        let isMin = Self.axBool(axWin, kAXMinimizedAttribute) ?? false
-                        if isMin && !settings.windowSwitcherShowMinimized && sameAppPID == nil {
-                            continue
-                        }
-
-                        let rawAXTitle = Self.axString(axWin, kAXTitleAttribute) ?? ""
-                        let axTitle = rawAXTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let isFull = Self.axBool(axWin, "AXFullScreen") ?? false
-
-                        let hasCloseBtn = Self.axHasElement(axWin, kAXCloseButtonAttribute)
-                        let hasMinBtn = Self.axHasElement(axWin, kAXMinimizeButtonAttribute)
-                        let hasZoomBtn = Self.axHasElement(axWin, kAXZoomButtonAttribute)
-                            || Self.axHasElement(axWin, "AXFullScreenButton")
-
-                        // Exclude borderless/auxiliary internal AXWindows (popovers, completion lists, backdrops)
-                        if !hasCloseBtn && !hasMinBtn && !hasZoomBtn && !isFull {
-                            if isSafariFamily || subrole != "AXStandardWindow" || axTitle.isEmpty {
-                                continue
-                            }
-                        }
-
-                        // Every real Safari browser/settings window has a non-empty AXTitle (e.g. "Start Page",
-                        // "Trang bắt đầu", "Untitled", webpage title, or Settings tab title); empty-title Safari
-                        // AXWindows are internal StartPage / TabOverview / AutoFill / Fullscreen helper windows.
-                        if isSafariFamily && axTitle.isEmpty {
-                            continue
-                        }
-
-                        let cgEntry = hasWID ? cgByWID[wid] : nil
-
-                        // For non-minimized, non-hidden windows with a CGWindowID, WindowServer must actually own
-                        // a visible layer-0 backing surface on >= 1 Space (eliminates alpha-0 / ordered-out / off-Space ghosts!).
-                        if !isMin && !appHidden && hasWID {
-                            guard let cgEntry else {
-                                continue
-                            }
-                            if cid != 0 && cgEntry.spaceIDs.isEmpty && !cgEntry.isOnScreen {
-                                continue
-                            }
-                        }
-
-                        var winBounds = cgEntry?.bounds ?? Self.axBounds(axWin) ?? .zero
-                        if bundleID == "com.apple.finder" && axTitle.isEmpty && winBounds.width >= mainDisplayBounds.width {
-                            continue
-                        }
-                        if (winBounds.width < 110 || winBounds.height < 80) && !isMin {
-                            continue
-                        }
-                        if winBounds == .zero {
-                            winBounds = CGRect(x: 0, y: 0, width: 1280, height: 800)
-                        }
-
-                        let resolvedLoc = Self.resolveWindowLocation(
-                            bounds: winBounds,
-                            spaceIDs: cgEntry?.spaceIDs ?? [],
-                            cgIsOnScreen: cgEntry?.isOnScreen ?? false,
-                            isMinimized: isMin,
-                            isAppHidden: appHidden,
-                            isFullscreen: isFull,
-                            displays: displays,
-                            spaceCatalog: spaceCatalog
-                        )
-
-                        let effectiveScope: WindowSwitcherScope = (sameAppPID != nil)
-                            ? .allSpacesAndDisplays
-                            : settings.windowSwitcherScope
-                        if !Self.matchesScope(
-                            effectiveScope,
-                            isOnCurrentDisplay: resolvedLoc.display.isActiveDisplay,
-                            isOnActiveDisplayCurrentSpace: resolvedLoc.isOnActiveDisplayCurrentSpace,
-                            isMinimized: isMin,
-                            isHidden: appHidden
-                        ) {
-                            continue
-                        }
-
-                        let resolvedTitle = !axTitle.isEmpty
-                            ? axTitle
-                            : (hasWID ? (scWindowTitlesByID[wid] ?? cgEntry?.cgTitle ?? "") : "")
-
-                        let itemID = hasWID ? "wid:\(wid)" : "ax:\(pid):\(axIdx)"
-                        let stateTier = Self.computeWindowStateTier(
-                            isVisibleOnAnyMonitorCurrentSpace: resolvedLoc.isVisibleOnItsDisplaySpace,
-                            isMinimized: isMin,
-                            isAppHidden: appHidden
-                        )
-                        let intraRank = Self.computeIntraAppRank(
-                            itemID: itemID,
-                            cgRank: cgEntry?.zRank,
-                            desktopOrder: resolvedLoc.desktopOrder,
-                            mruWindowKeys: mruWindowKeys,
-                            fallbackOffset: axIdx
-                        )
-
-                        let item = SwitchableWindowItem(
-                            id: itemID,
-                            windowID: hasWID ? wid : nil,
-                            pid: pid,
-                            bundleIdentifier: bundleID,
-                            appName: appName,
-                            windowTitle: resolvedTitle,
-                            appIcon: appIcon,
-                            bounds: winBounds,
-                            displayIndex: resolvedLoc.display.index,
-                            displayName: resolvedLoc.display.name,
-                            desktopName: resolvedLoc.desktopName,
-                            spaceID: resolvedLoc.primarySpaceID,
-                            totalDisplaysCount: displays.count,
-                            isOnCurrentDisplay: resolvedLoc.display.isActiveDisplay,
-                            isOnCurrentSpace: resolvedLoc.isVisibleOnItsDisplaySpace,
-                            isMinimized: isMin,
-                            isAppHidden: appHidden,
-                            isFullscreen: isFull || resolvedLoc.isFullScreenSpace,
-                            isWindowlessApp: false,
-                            axWindow: axWin
-                        )
-                        candidates.append(RankedCandidate(
-                            item: item,
-                            appGroupRank: appRank,
-                            stateTier: stateTier,
-                            intraAppRank: intraRank
-                        ))
-                        appProducedWindow = true
+                for (axIdx, winSnap) in snapshot.windows.enumerated() {
+                    let axWin = winSnap.element
+                    let wid = winSnap.wid
+                    let hasWID = winSnap.hasWID
+                    if hasWID {
+                        if handledWIDs.contains(wid) { continue }
+                        handledWIDs.insert(wid)
                     }
+
+                    guard winSnap.role == "AXWindow" else { continue }
+                    guard winSnap.subrole == "AXStandardWindow" || winSnap.subrole == "AXDialog" else { continue }
+
+                    let isMin = winSnap.isMinimized
+                    if isMin && !settings.windowSwitcherShowMinimized && sameAppPID == nil {
+                        continue
+                    }
+
+                    let axTitle = winSnap.title
+                    let isFull = winSnap.isFullScreen
+
+                    // Exclude borderless/auxiliary internal AXWindows (popovers, completion lists, backdrops)
+                    if !winSnap.hasCloseBtn && !winSnap.hasMinBtn && !winSnap.hasZoomBtn && !isFull {
+                        if isSafariFamily || winSnap.subrole != "AXStandardWindow" || axTitle.isEmpty {
+                            continue
+                        }
+                    }
+
+                    if isSafariFamily && axTitle.isEmpty {
+                        continue
+                    }
+
+                    let cgEntry = hasWID ? cgByWID[wid] : nil
+
+                    // For non-minimized, non-hidden windows with a CGWindowID, WindowServer must actually own
+                    // a visible layer-0 backing surface on >= 1 Space (eliminates alpha-0 / ordered-out / off-Space ghosts!).
+                    if !isMin && !appHidden && hasWID {
+                        guard let cgEntry else {
+                            continue
+                        }
+                        if cid != 0 && cgEntry.spaceIDs.isEmpty && !cgEntry.isOnScreen {
+                            continue
+                        }
+                    }
+
+                    var winBounds = cgEntry?.bounds ?? Self.axBounds(axWin) ?? .zero
+                    if bundleID == "com.apple.finder" && axTitle.isEmpty && winBounds.width >= mainDisplayBounds.width {
+                        continue
+                    }
+                    if (winBounds.width < 110 || winBounds.height < 80) && !isMin {
+                        continue
+                    }
+                    if winBounds == .zero {
+                        winBounds = CGRect(x: 0, y: 0, width: 1280, height: 800)
+                    }
+
+                    let resolvedLoc = Self.resolveWindowLocation(
+                        bounds: winBounds,
+                        spaceIDs: cgEntry?.spaceIDs ?? [],
+                        cgIsOnScreen: cgEntry?.isOnScreen ?? false,
+                        isMinimized: isMin,
+                        isAppHidden: appHidden,
+                        isFullscreen: isFull,
+                        displays: displays,
+                        spaceCatalog: spaceCatalog
+                    )
+
+                    let effectiveScope: WindowSwitcherScope = (sameAppPID != nil)
+                        ? .allSpacesAndDisplays
+                        : settings.windowSwitcherScope
+                    if !Self.matchesScope(
+                        effectiveScope,
+                        isOnCurrentDisplay: resolvedLoc.display.isActiveDisplay,
+                        isOnActiveDisplayCurrentSpace: resolvedLoc.isOnActiveDisplayCurrentSpace,
+                        isMinimized: isMin,
+                        isHidden: appHidden
+                    ) {
+                        continue
+                    }
+
+                    let resolvedTitle = !axTitle.isEmpty
+                        ? axTitle
+                        : (hasWID ? (scWindowTitlesByID[wid] ?? cgEntry?.cgTitle ?? "") : "")
+
+                    let itemID = hasWID ? "wid:\(wid)" : "ax:\(pid):\(axIdx)"
+                    let stateTier = Self.computeWindowStateTier(
+                        isVisibleOnAnyMonitorCurrentSpace: resolvedLoc.isVisibleOnItsDisplaySpace,
+                        isMinimized: isMin,
+                        isAppHidden: appHidden
+                    )
+                    let intraRank = Self.computeIntraAppRank(
+                        itemID: itemID,
+                        cgRank: cgEntry?.zRank,
+                        desktopOrder: resolvedLoc.desktopOrder,
+                        mruWindowKeys: mruWindowKeys,
+                        fallbackOffset: axIdx
+                    )
+
+                    let item = SwitchableWindowItem(
+                        id: itemID,
+                        windowID: hasWID ? wid : nil,
+                        pid: pid,
+                        bundleIdentifier: bundleID,
+                        appName: appName,
+                        windowTitle: resolvedTitle,
+                        appIcon: appIcon,
+                        bounds: winBounds,
+                        displayIndex: resolvedLoc.display.index,
+                        displayName: resolvedLoc.display.name,
+                        desktopName: resolvedLoc.desktopName,
+                        spaceID: resolvedLoc.primarySpaceID,
+                        totalDisplaysCount: displays.count,
+                        isOnCurrentDisplay: resolvedLoc.display.isActiveDisplay,
+                        isOnCurrentSpace: resolvedLoc.isVisibleOnItsDisplaySpace,
+                        isMinimized: isMin,
+                        isAppHidden: appHidden,
+                        isFullscreen: isFull || resolvedLoc.isFullScreenSpace,
+                        isWindowlessApp: false,
+                        axWindow: axWin
+                    )
+                    candidates.append(RankedCandidate(
+                        item: item,
+                        appGroupRank: appRank,
+                        stateTier: stateTier,
+                        intraAppRank: intraRank
+                    ))
+                    appProducedWindow = true
                 }
             }
 
@@ -935,30 +962,206 @@ final class WindowSwitcherService: ObservableObject {
 
     // MARK: - Live ScreenCaptureKit Thumbnails & Debounced High-Res Zoom Preview
 
+    private struct AXWindowSnapshot {
+        let element: AXUIElement
+        let wid: CGWindowID
+        let hasWID: Bool
+        let role: String
+        let subrole: String
+        let isMinimized: Bool
+        let title: String
+        let isFullScreen: Bool
+        let hasCloseBtn: Bool
+        let hasMinBtn: Bool
+        let hasZoomBtn: Bool
+    }
+
+    private struct AXAppSnapshot {
+        let succeeded: Bool
+        let rawCount: Int
+        let windows: [AXWindowSnapshot]
+    }
+
+    private nonisolated static let batchedAXWindowAttrs: [String] = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXMinimizedAttribute,
+        kAXTitleAttribute,
+        "AXFullScreen",
+        kAXCloseButtonAttribute,
+        kAXMinimizeButtonAttribute,
+        kAXZoomButtonAttribute,
+        "AXFullScreenButton"
+    ]
+
+    private nonisolated static func prefetchAXAppSnapshots(
+        pids: [pid_t],
+        maxWaitSeconds: TimeInterval
+    ) -> [pid_t: AXAppSnapshot] {
+        guard !pids.isEmpty else { return [:] }
+        let lock = NSLock()
+        var results: [pid_t: AXAppSnapshot] = [:]
+        results.reserveCapacity(pids.count)
+
+        let sem = DispatchSemaphore(value: 4)
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInteractive)
+
+        for pid in pids {
+            group.enter()
+            queue.async {
+                sem.wait()
+                defer {
+                    sem.signal()
+                    group.leave()
+                }
+                let axApp = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(axApp, 0.045)
+                var winsRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
+                      let axWins = winsRef as? [AXUIElement] else {
+                    return
+                }
+
+                let attrsCF = Self.batchedAXWindowAttrs as CFArray
+                var snaps: [AXWindowSnapshot] = []
+                snaps.reserveCapacity(axWins.count)
+                for axWin in axWins {
+                    AXUIElementSetMessagingTimeout(axWin, 0.04)
+                    var wid: CGWindowID = 0
+                    let hasWID = (_AXUIElementGetWindow(axWin, &wid) == .success && wid != 0)
+
+                    var valuesCF: CFArray?
+                    let multiErr = AXUIElementCopyMultipleAttributeValues(axWin, attrsCF, [], &valuesCF)
+                    var role = ""
+                    var subrole = ""
+                    var isMin = false
+                    var title = ""
+                    var isFull = false
+                    var hasClose = false
+                    var hasMin = false
+                    var hasZoom = false
+
+                    if multiErr == .success, let arr = valuesCF as? [Any], arr.count >= 9 {
+                        role = (arr[0] as? String) ?? ""
+                        subrole = (arr[1] as? String) ?? ""
+                        isMin = (arr[2] as? NSNumber)?.boolValue ?? false
+                        title = ((arr[3] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        isFull = (arr[4] as? NSNumber)?.boolValue ?? false
+                        hasClose = isValidAXAttributeValue(arr[5])
+                        hasMin = isValidAXAttributeValue(arr[6])
+                        hasZoom = isValidAXAttributeValue(arr[7]) || isValidAXAttributeValue(arr[8])
+                    } else {
+                        role = Self.axString(axWin, kAXRoleAttribute) ?? ""
+                        subrole = Self.axString(axWin, kAXSubroleAttribute) ?? ""
+                        isMin = Self.axBool(axWin, kAXMinimizedAttribute) ?? false
+                        title = (Self.axString(axWin, kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        isFull = Self.axBool(axWin, "AXFullScreen") ?? false
+                        hasClose = Self.axHasElement(axWin, kAXCloseButtonAttribute)
+                        hasMin = Self.axHasElement(axWin, kAXMinimizeButtonAttribute)
+                        hasZoom = Self.axHasElement(axWin, kAXZoomButtonAttribute) || Self.axHasElement(axWin, "AXFullScreenButton")
+                    }
+
+                    snaps.append(AXWindowSnapshot(
+                        element: axWin,
+                        wid: wid,
+                        hasWID: hasWID,
+                        role: role,
+                        subrole: subrole,
+                        isMinimized: isMin,
+                        title: title,
+                        isFullScreen: isFull,
+                        hasCloseBtn: hasClose,
+                        hasMinBtn: hasMin,
+                        hasZoomBtn: hasZoom
+                    ))
+                }
+
+                let appSnap = AXAppSnapshot(succeeded: true, rawCount: axWins.count, windows: snaps)
+                lock.lock()
+                results[pid] = appSnap
+                lock.unlock()
+            }
+        }
+
+        _ = group.wait(timeout: .now() + maxWaitSeconds)
+        lock.lock()
+        let snapshot = results
+        lock.unlock()
+        return snapshot
+    }
+
+    private nonisolated static func isValidAXAttributeValue(_ value: Any) -> Bool {
+        let obj = value as AnyObject
+        // AXUIElementCopyMultipleAttributeValues returns AXValue(kAXValueAXErrorType) for missing attributes
+        if CFGetTypeID(obj) == AXValueGetTypeID() {
+            let axVal = unsafeBitCast(obj, to: AXValue.self)
+            if AXValueGetType(axVal) == .axError {
+                return false
+            }
+        }
+        return !(obj is NSNull)
+    }
+
     func handleSwitcherDidHide() {
         thumbnailCaptureTask?.cancel()
         thumbnailCaptureTask = nil
         zoomCaptureTask?.cancel()
         zoomCaptureTask = nil
+        hidePruneTask?.cancel()
+        hidePruneTask = nil
+        zoomPreviewIsHighResForWindowID = nil
         if zoomedPreviewImage != nil {
             zoomedPreviewImage = nil
         }
         if zoomedPreviewWindowID != nil {
             zoomedPreviewWindowID = nil
         }
-        if !thumbnails.isEmpty {
-            thumbnails = [:]
+        // Prune thumbnails & SCWindow handles to live session window IDs (strictly capped at <= 24 warm LRU on hide)
+        // instead of clearing everything — prevents unbounded growth across closed windows while keeping
+        // open windows' thumbnails warm for 0ms instant switcher open & keyboard stepping!
+        let liveIDs = Set(allSessionItems.compactMap(\.windowID))
+        pruneThumbnails(keeping: liveIDs, maxEntries: Self.maxWarmThumbnailsOnHide)
+        if !scWindowsByID.isEmpty {
+            let warmIDs = Set(thumbnails.keys).union(liveIDs.prefix(Self.maxWarmThumbnailsOnHide))
+            scWindowsByID = scWindowsByID.filter { warmIDs.contains($0.key) }
         }
-        thumbnailLRUOrder.removeAll(keepingCapacity: false)
-        scWindowsByID.removeAll(keepingCapacity: false)
         if scWindowTitlesByID.count > 64 {
-            let liveIDs = Set(allSessionItems.compactMap(\.windowID))
             scWindowTitlesByID = scWindowTitlesByID.filter { liveIDs.contains($0.key) }
         }
-        allSessionItems.removeAll(keepingCapacity: false)
-        if !items.isEmpty {
-            items = []
+
+        // One-shot (non-repeating) post-hide check after 3s to evict thumbnails of any windows closed after hiding.
+        if !thumbnails.isEmpty {
+            hidePruneTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard let self, !Task.isCancelled, !WindowSwitcherController.shared.isVisible else { return }
+                let stillOpenIDs = await Task.detached(priority: .utility) {
+                    Self.currentLayer0WindowIDs()
+                }.value
+                guard !Task.isCancelled, !WindowSwitcherController.shared.isVisible else { return }
+                self.pruneThumbnails(keeping: stillOpenIDs, maxEntries: Self.maxWarmThumbnailsOnHide)
+                self.scWindowsByID = self.scWindowsByID.filter { stillOpenIDs.contains($0.key) }
+                self.allSessionItems.removeAll { item in
+                    guard let wid = item.windowID else { return false }
+                    return !stillOpenIDs.contains(wid)
+                }
+                self.hidePruneTask = nil
+            }
         }
+    }
+
+    private nonisolated static func currentLayer0WindowIDs() -> Set<CGWindowID> {
+        let raw = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var ids = Set<CGWindowID>()
+        ids.reserveCapacity(raw.count)
+        for dict in raw {
+            let layer = dict[kCGWindowLayer as String] as? Int ?? -1
+            guard layer == 0 else { continue }
+            if let wid = dict[kCGWindowNumber as String] as? CGWindowID {
+                ids.insert(wid)
+            }
+        }
+        return ids
     }
 
     func hasDuplicateWindowTitle(for item: SwitchableWindowItem) -> Bool {
@@ -975,20 +1178,30 @@ final class WindowSwitcherService: ObservableObject {
         }
     }
 
-    private func pruneThumbnails(keeping validIDs: Set<CGWindowID>) {
+    private func pruneThumbnails(keeping validIDs: Set<CGWindowID>, maxEntries: Int = WindowSwitcherService.maxCachedThumbnails) {
         guard !thumbnails.isEmpty else { return }
-        let filtered = thumbnails.filter { validIDs.contains($0.key) }
+        var filtered = thumbnails.filter { validIDs.contains($0.key) }
+        thumbnailLRUOrder.removeAll { !validIDs.contains($0) }
+        while thumbnailLRUOrder.count > maxEntries {
+            let oldest = thumbnailLRUOrder.removeFirst()
+            filtered.removeValue(forKey: oldest)
+        }
+        if filtered.count > maxEntries {
+            let keep = Set(thumbnailLRUOrder.suffix(maxEntries))
+            filtered = filtered.filter { keep.contains($0.key) }
+        }
+        thumbnailCapturedAt = thumbnailCapturedAt.filter { filtered[$0.key] != nil }
         if filtered.count != thumbnails.count {
-            thumbnailLRUOrder.removeAll { !validIDs.contains($0) }
             thumbnails = filtered
         }
     }
 
-    private func mergeThumbnailsBatch(_ batch: [CGWindowID: NSImage]) {
+    private func mergeThumbnailsBatch(_ batch: [CGWindowID: NSImage], capturedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
         guard !batch.isEmpty, WindowSwitcherController.shared.isVisible else { return }
         var updated = thumbnails
         for (wid, img) in batch {
             updated[wid] = img
+            thumbnailCapturedAt[wid] = capturedAt
             if let idx = thumbnailLRUOrder.firstIndex(of: wid) {
                 thumbnailLRUOrder.remove(at: idx)
             }
@@ -997,10 +1210,12 @@ final class WindowSwitcherService: ObservableObject {
         while thumbnailLRUOrder.count > Self.maxCachedThumbnails {
             let oldest = thumbnailLRUOrder.removeFirst()
             updated.removeValue(forKey: oldest)
+            thumbnailCapturedAt.removeValue(forKey: oldest)
         }
         if updated.count > Self.maxCachedThumbnails {
             let keep = Set(thumbnailLRUOrder.suffix(Self.maxCachedThumbnails))
             updated = updated.filter { keep.contains($0.key) }
+            thumbnailCapturedAt = thumbnailCapturedAt.filter { keep.contains($0.key) }
         }
         thumbnails = updated
     }
@@ -1096,41 +1311,100 @@ final class WindowSwitcherService: ObservableObject {
                 applySearchFilterFromSessionCache(resetSelectionToFirst: false)
             }
 
-            // Capture High-Res Zoom Preview for currently selected item FIRST
-            requestHighResZoomPreviewForSelection(debounced: false)
+            // Capture High-Res Zoom Preview for currently selected item FIRST (without cancelling one already in flight for the same window)
+            let currentSelectedWID = self.selectedItem?.windowID
+            if didMutateSessionItems || (currentSelectedWID != nil && self.zoomPreviewIsHighResForWindowID != currentSelectedWID && self.zoomCaptureTask == nil) {
+                requestHighResZoomPreviewForSelection(debounced: false)
+            }
 
-            // Capture strip thumbnails in batches (bounded by maxCachedThumbnails),
-            // pruning any 100% transparent empty ghost windows
-            let activeSnapshot = Array(self.allSessionItems.prefix(Self.maxCachedThumbnails))
+            // Prioritize selected item & its neighbors outward, skip thumbnails captured within freshness TTL,
+            // and capture up to 3 windows concurrently so the strip fills fast without contending with keyboard stepping.
+            let cappedSnapshot = Array(self.allSessionItems.prefix(Self.maxCachedThumbnails))
+            let anchor = min(max(0, self.selectedIndex), max(0, cappedSnapshot.count - 1))
+            let orderedIndices = cappedSnapshot.indices.sorted { abs($0 - anchor) < abs($1 - anchor) }
+            let now = CFAbsoluteTimeGetCurrent()
+
+            struct CaptureJob: @unchecked Sendable {
+                let wid: CGWindowID
+                let scWin: SCWindow
+                let verifyOpacity: Bool
+                let hadWarmThumbnail: Bool
+            }
+
+            var jobs: [CaptureJob] = []
+            jobs.reserveCapacity(orderedIndices.count)
+            var hasMissingThumbnails = false
+            for idx in orderedIndices {
+                let item = cappedSnapshot[idx]
+                guard let wid = item.windowID, let scWin = winMap[wid] else { continue }
+                let hadWarm = (self.thumbnails[wid] != nil)
+                if hadWarm,
+                   let capturedAt = self.thumbnailCapturedAt[wid],
+                   (now - capturedAt) < Self.thumbnailFreshnessTTL {
+                    continue
+                }
+                if !hadWarm {
+                    hasMissingThumbnails = true
+                }
+                let shouldVerifyOpacity = !item.isMinimized && !item.isAppHidden && !item.isWindowlessApp && (
+                    item.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                    Self.isSafariBundleIdentifier(item.bundleIdentifier)
+                )
+                jobs.append(CaptureJob(wid: wid, scWin: scWin, verifyOpacity: shouldVerifyOpacity, hadWarmThumbnail: hadWarm))
+            }
+
             var pendingBatch: [CGWindowID: NSImage] = [:]
             var transparentGhostWIDs = Set<CGWindowID>()
+            let maxConcurrency = 3
 
-            for item in activeSnapshot {
-                if Task.isCancelled || !WindowSwitcherController.shared.isVisible { break }
-                guard let wid = item.windowID, let scWin = winMap[wid] else { continue }
-                if let cgImg = await Self.captureSCWindowImage(scWin: scWin, maxDimension: 520) {
-                    if Task.isCancelled || !WindowSwitcherController.shared.isVisible { break }
-                    let shouldVerifyOpacity = !item.isMinimized && !item.isAppHidden && !item.isWindowlessApp && (
-                        item.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                        Self.isSafariBundleIdentifier(item.bundleIdentifier)
-                    )
-                    if shouldVerifyOpacity && Self.isImageCompletelyTransparent(cgImg) {
+            await withTaskGroup(of: (CGWindowID, CGImage?, Bool).self) { group in
+                var nextJobIndex = 0
+                func enqueueNext() {
+                    guard nextJobIndex < jobs.count else { return }
+                    let job = jobs[nextJobIndex]
+                    nextJobIndex += 1
+                    group.addTask {
+                        let cgImg = await Self.captureSCWindowImage(scWin: job.scWin, maxDimension: Self.stripThumbnailMaxDimension)
+                        let isGhost: Bool
+                        if let cgImg, job.verifyOpacity {
+                            isGhost = Self.isImageCompletelyTransparent(cgImg)
+                        } else {
+                            isGhost = false
+                        }
+                        return (job.wid, cgImg, isGhost)
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrency, jobs.count) {
+                    enqueueNext()
+                }
+
+                while let (wid, cgImg, isGhost) = await group.next() {
+                    if Task.isCancelled || !WindowSwitcherController.shared.isVisible {
+                        group.cancelAll()
+                        break
+                    }
+                    enqueueNext()
+                    guard let cgImg else { continue }
+                    if isGhost {
                         transparentGhostWIDs.insert(wid)
                         continue
                     }
-
                     let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
                     pendingBatch[wid] = nsImg
                     if self.selectedItem?.windowID == wid && self.zoomedPreviewImage == nil {
                         self.zoomedPreviewImage = nsImg
                         self.zoomedPreviewWindowID = wid
                     }
-                    if pendingBatch.count >= 4 {
+                    // Stream partial batches of 4 when filling missing cold thumbnails;
+                    // when all cards already have warm thumbnails, flush once at the end to avoid mid-step re-renders.
+                    if hasMissingThumbnails && pendingBatch.count >= 4 {
                         self.mergeThumbnailsBatch(pendingBatch)
                         pendingBatch.removeAll(keepingCapacity: true)
                     }
                 }
             }
+
             if !pendingBatch.isEmpty && !Task.isCancelled && WindowSwitcherController.shared.isVisible {
                 self.mergeThumbnailsBatch(pendingBatch)
             }
@@ -1149,15 +1423,25 @@ final class WindowSwitcherService: ObservableObject {
     }
 
     private func requestHighResZoomPreviewForSelection(debounced: Bool) {
-        zoomCaptureTask?.cancel()
         guard let item = selectedItem, let wid = item.windowID else {
-            zoomedPreviewImage = nil
-            zoomedPreviewWindowID = nil
+            zoomCaptureTask?.cancel()
+            zoomCaptureTask = nil
+            zoomPreviewIsHighResForWindowID = nil
+            if zoomedPreviewImage != nil { zoomedPreviewImage = nil }
+            if zoomedPreviewWindowID != nil { zoomedPreviewWindowID = nil }
             return
         }
 
-        // Instant 0ms preview from strip thumbnail cache while stepping rapidly
+        if zoomedPreviewWindowID == wid && zoomPreviewIsHighResForWindowID == wid && zoomedPreviewImage != nil {
+            return
+        }
+
+        zoomCaptureTask?.cancel()
+        zoomCaptureTask = nil
+
+        // Instant 0ms preview from warm strip thumbnail cache while stepping rapidly
         if zoomedPreviewWindowID != wid {
+            zoomPreviewIsHighResForWindowID = nil
             if let cached = thumbnails[wid] {
                 touchThumbnailLRU(wid)
                 zoomedPreviewImage = cached
@@ -1171,7 +1455,7 @@ final class WindowSwitcherService: ObservableObject {
 
         zoomCaptureTask = Task { @MainActor in
             if debounced {
-                try? await Task.sleep(nanoseconds: 65_000_000)
+                try? await Task.sleep(nanoseconds: 90_000_000)
                 guard !Task.isCancelled, WindowSwitcherController.shared.isVisible else { return }
             }
             if let cgImg = await Self.captureSCWindowImage(scWin: scWin, maxDimension: 1440) {
@@ -1180,10 +1464,11 @@ final class WindowSwitcherService: ObservableObject {
                 if self.selectedItem?.windowID == wid {
                     self.zoomedPreviewImage = nsImg
                     self.zoomedPreviewWindowID = wid
+                    self.zoomPreviewIsHighResForWindowID = wid
                 }
-                if self.thumbnails[wid] == nil {
-                    self.mergeThumbnailsBatch([wid: nsImg])
-                }
+            }
+            if self.selectedItem?.windowID == wid {
+                self.zoomCaptureTask = nil
             }
         }
     }
@@ -2041,28 +2326,28 @@ final class WindowSwitcherService: ObservableObject {
         return true
     }
 
-    private static func asAXUIElement(_ ref: CFTypeRef?) -> AXUIElement? {
+    private nonisolated static func asAXUIElement(_ ref: CFTypeRef?) -> AXUIElement? {
         guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
         return unsafeBitCast(ref, to: AXUIElement.self)
     }
 
-    private static func asAXValue(_ ref: CFTypeRef?) -> AXValue? {
+    private nonisolated static func asAXValue(_ ref: CFTypeRef?) -> AXValue? {
         guard let ref, CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
         return unsafeBitCast(ref, to: AXValue.self)
     }
 
-    private static func axHasElement(_ elem: AXUIElement, _ attr: String) -> Bool {
+    private nonisolated static func axHasElement(_ elem: AXUIElement, _ attr: String) -> Bool {
         var ref: CFTypeRef?
         return AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success && ref != nil
     }
 
-    private static func axString(_ elem: AXUIElement, _ attr: String) -> String? {
+    private nonisolated static func axString(_ elem: AXUIElement, _ attr: String) -> String? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success else { return nil }
         return ref as? String
     }
 
-    private static func axBool(_ elem: AXUIElement, _ attr: String) -> Bool? {
+    private nonisolated static func axBool(_ elem: AXUIElement, _ attr: String) -> Bool? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success else { return nil }
         return ref as? Bool

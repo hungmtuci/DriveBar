@@ -1162,8 +1162,14 @@ final class WindowSwitcherController: NSObject, ObservableObject {
             LauncherPanelController.shared.hide()
         }
 
-        // Verify live Accessibility / EventTap health right before presenting
-        refreshEventTapState()
+        // Only re-verify EventTap health when tap isn't already live (avoids redundant AX/ScreenRecording IPC on every show)
+        let tapAlreadyLive: Bool = {
+            guard isEventTapActive, let tap = eventTap else { return false }
+            return CGEvent.tapIsEnabled(tap: tap)
+        }()
+        if !tapAlreadyLive {
+            refreshEventTapState()
+        }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         if let front = NSWorkspace.shared.frontmostApplication,
@@ -1209,10 +1215,10 @@ final class WindowSwitcherController: NSObject, ObservableObject {
             ?? NSScreen.main
             ?? NSScreen.screens.first
         if let screen {
-            panel.setFrame(screen.frame, display: true)
-            panel.contentView?.frame = NSRect(origin: .zero, size: screen.frame.size)
-            panel.contentView?.needsLayout = true
-            panel.contentView?.layoutSubtreeIfNeeded()
+            if panel.frame != screen.frame {
+                panel.setFrame(screen.frame, display: false)
+                panel.contentView?.frame = NSRect(origin: .zero, size: screen.frame.size)
+            }
             if self.layoutSnapshot.stripCardFrame == .zero {
                 let cardW = min(screen.frame.width - 52, 1280)
                 let cardH: CGFloat = 224
@@ -1226,11 +1232,7 @@ final class WindowSwitcherController: NSObject, ObservableObject {
         syncSharedTapConfiguration()
         installAuxiliaryMonitors()
 
-        if #available(macOS 14.0, *) {
-            NSApp.activate()
-        }
         NSApp.activate(ignoringOtherApps: true)
-        NSRunningApplication.current.activate(options: [.activateAllWindows])
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
 
@@ -1409,11 +1411,10 @@ final class WindowSwitcherController: NSObject, ObservableObject {
         isPinnedOpen = true
         activeHoldModifierMask = []
         screenshotGraceUntil = 0
+        stagePanel?.orderOut(nil)
         syncSharedTapConfiguration()
         removeAuxiliaryMonitors()
         WindowSwitcherService.shared.handleSwitcherDidHide()
-        stagePanel?.contentView?.layoutSubtreeIfNeeded()
-        stagePanel?.orderOut(nil)
 
         if restorePreviousApp,
            let prev = previousFrontApp,
